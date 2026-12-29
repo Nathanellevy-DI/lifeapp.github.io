@@ -1,0 +1,631 @@
+import { useCallback, useEffect, useState } from 'react';
+import type {
+  AppDataSnapshot,
+  AppSettings,
+  ArmyContact,
+  ContactInteraction,
+  ShoppingCategory,
+  ShoppingItem,
+  ShoppingList,
+} from '../types/models';
+
+const STORAGE_KEY = 'lifeapp_duo_state_v1';
+
+interface PersistedState {
+  version: number;
+  shoppingLists: ShoppingList[];
+  shoppingItems: ShoppingItem[];
+  contacts: ArmyContact[];
+  settings: AppSettings;
+}
+
+function makeId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
+  }
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function offsetDate(daysFromToday: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() + daysFromToday);
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+function createInitialState(): PersistedState {
+  const now = new Date().toISOString();
+  const groceriesId = 'list_groceries';
+  const baseGearId = 'list_base';
+
+  return {
+    version: 1,
+    shoppingLists: [
+      { id: groceriesId, name: 'Groceries', createdAt: now },
+      { id: baseGearId, name: 'Base & Gear', createdAt: now },
+    ],
+    shoppingItems: [
+      {
+        id: 'item_1',
+        listId: groceriesId,
+        name: 'Whole Milk 3%',
+        quantity: '2',
+        unit: 'L',
+        category: 'Dairy & Eggs',
+        note: 'Carton, not bag',
+        checked: false,
+        priority: 'normal',
+        createdAt: now,
+      },
+      {
+        id: 'item_2',
+        listId: groceriesId,
+        name: 'Free-Range Eggs',
+        quantity: '12',
+        unit: 'pcs',
+        category: 'Dairy & Eggs',
+        note: 'Size L',
+        checked: false,
+        priority: 'normal',
+        createdAt: now,
+      },
+      {
+        id: 'item_3',
+        listId: groceriesId,
+        name: 'Cherry Tomatoes & Cucumbers',
+        quantity: '1',
+        unit: 'kg',
+        category: 'Produce',
+        note: '',
+        checked: false,
+        priority: 'normal',
+        createdAt: now,
+      },
+      {
+        id: 'item_4',
+        listId: groceriesId,
+        name: 'Sourdough Bread',
+        quantity: '1',
+        unit: 'loaf',
+        category: 'Bakery',
+        note: 'Sliced',
+        checked: false,
+        priority: 'urgent',
+        createdAt: now,
+      },
+      {
+        id: 'item_5',
+        listId: groceriesId,
+        name: 'Chicken Breast',
+        quantity: '1.5',
+        unit: 'kg',
+        category: 'Meat & Deli',
+        note: 'Fresh tray',
+        checked: false,
+        priority: 'normal',
+        createdAt: now,
+      },
+      {
+        id: 'item_6',
+        listId: groceriesId,
+        name: 'Ground Black Coffee',
+        quantity: '2',
+        unit: 'pack',
+        category: 'Beverages',
+        note: 'Fine grind',
+        checked: true,
+        priority: 'normal',
+        createdAt: now,
+        checkedAt: now,
+      },
+      {
+        id: 'item_7',
+        listId: baseGearId,
+        name: 'Thermal Crew Socks',
+        quantity: '4',
+        unit: 'pair',
+        category: 'Base & Gear',
+        note: 'Merino blend',
+        checked: false,
+        priority: 'urgent',
+        createdAt: now,
+      },
+      {
+        id: 'item_8',
+        listId: baseGearId,
+        name: 'AA Lithium Batteries',
+        quantity: '8',
+        unit: 'pcs',
+        category: 'Base & Gear',
+        note: 'For headlamp & optic',
+        checked: false,
+        priority: 'normal',
+        createdAt: now,
+      },
+      {
+        id: 'item_9',
+        listId: baseGearId,
+        name: 'Zip Ties (Black Heavy Duty)',
+        quantity: '1',
+        unit: 'pack',
+        category: 'Base & Gear',
+        note: '200mm',
+        checked: false,
+        priority: 'normal',
+        createdAt: now,
+      },
+    ],
+    contacts: [
+      {
+        id: 'cnt_1',
+        fullName: 'Daniel Cohen',
+        rank: 'Capt',
+        unit: 'Company B · 51st Bn',
+        role: 'Company Commander',
+        baseLocation: 'Northern Sector HQ',
+        phone: '+972 52-418-2901',
+        secondaryPhone: '',
+        email: '',
+        callsign: 'Bravo-6',
+        status: 'Command',
+        tags: ['HQ', 'Command', 'Approvals'],
+        notes: 'Prefers brief WhatsApp messages before 21:00. Weekly sync every Sunday morning.',
+        followUpDate: offsetDate(1),
+        pinned: true,
+        interactions: [
+          {
+            id: 'int_1',
+            type: 'call',
+            summary: 'Confirmed reserve schedule dates and equipment sign-off.',
+            createdAt: new Date(Date.now() - 86400000 * 2).toISOString(),
+          },
+          {
+            id: 'int_2',
+            type: 'message',
+            summary: 'Sent updated roster sheet for next month.',
+            createdAt: new Date(Date.now() - 86400000 * 6).toISOString(),
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: 'cnt_2',
+        fullName: 'Omer Mizrahi',
+        rank: 'SSgt',
+        unit: 'Logistics · 51st Bn',
+        role: 'Quartermaster / Supply NCO',
+        baseLocation: 'Depot 4 · Logistics Wing',
+        phone: '+972 54-782-1140',
+        secondaryPhone: '',
+        email: '',
+        callsign: 'Supply-2',
+        status: 'Logistics',
+        tags: ['Gear', 'Supply', 'Vest'],
+        notes: 'Warehouse open Sun–Thu 08:30–16:00. Call 30 mins ahead for vest & radio swaps.',
+        followUpDate: offsetDate(0),
+        pinned: true,
+        interactions: [
+          {
+            id: 'int_3',
+            type: 'meeting',
+            summary: 'Checked ceramic plate sizes; replacement harness arriving Thursday.',
+            createdAt: new Date(Date.now() - 86400000 * 3).toISOString(),
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: 'cnt_3',
+        fullName: 'Noa Ben-David',
+        rank: '1Lt',
+        unit: 'Medical · Brigade Staff',
+        role: 'Battalion Medic Officer',
+        baseLocation: 'Main Clinic',
+        phone: '+972 50-619-4432',
+        secondaryPhone: '',
+        email: '',
+        callsign: 'Med-1',
+        status: 'Medical',
+        tags: ['Medical', 'Forms'],
+        notes: 'Handles medical clearance forms and refresher course sign-ups.',
+        followUpDate: '',
+        pinned: false,
+        interactions: [
+          {
+            id: 'int_4',
+            type: 'note',
+            summary: 'Submitted annual medical form; approved through Q4.',
+            createdAt: new Date(Date.now() - 86400000 * 14).toISOString(),
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: 'cnt_4',
+        fullName: 'Itay Peretz',
+        rank: 'Sgt',
+        unit: 'Platoon 2 · Company B',
+        role: 'Transport & Vehicle Lead',
+        baseLocation: 'Motor Pool',
+        phone: '+972 53-904-7715',
+        secondaryPhone: '',
+        email: '',
+        callsign: 'Wheels-4',
+        status: 'Reserve',
+        tags: ['Transport', 'Carpool'],
+        notes: 'Lives in Tel Aviv; coordinates rides to base on Sunday mornings.',
+        followUpDate: offsetDate(5),
+        pinned: false,
+        interactions: [],
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    settings: {
+      theme: 'system',
+      defaultModule: 'shopping',
+      compactDensity: false,
+      showCheckedItems: true,
+    },
+  };
+}
+
+function loadState(): PersistedState {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return createInitialState();
+    const parsed = JSON.parse(raw) as Partial<PersistedState>;
+    const fallback = createInitialState();
+    return {
+      version: 1,
+      shoppingLists:
+        Array.isArray(parsed.shoppingLists) && parsed.shoppingLists.length > 0
+          ? parsed.shoppingLists
+          : fallback.shoppingLists,
+      shoppingItems: Array.isArray(parsed.shoppingItems)
+        ? parsed.shoppingItems
+        : fallback.shoppingItems,
+      contacts: Array.isArray(parsed.contacts) ? parsed.contacts : fallback.contacts,
+      settings: { ...fallback.settings, ...(parsed.settings ?? {}) },
+    };
+  } catch {
+    return createInitialState();
+  }
+}
+
+export function normalizePhoneForWhatsApp(phone: string): string {
+  const digits = phone.replace(/[^\d+]/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('+')) {
+    return digits.slice(1);
+  }
+  // Israeli local 05x -> 9725x convenience
+  if (digits.startsWith('05') && digits.length === 10) {
+    return `972${digits.slice(1)}`;
+  }
+  return digits;
+}
+
+export function buildContactVCard(contact: ArmyContact): string {
+  const lines = [
+    'BEGIN:VCARD',
+    'VERSION:3.0',
+    `FN:${contact.rank ? `${contact.rank} ` : ''}${contact.fullName}`,
+    `N:;${contact.fullName};;${contact.rank};`,
+    contact.unit ? `ORG:${contact.unit}` : '',
+    contact.role ? `TITLE:${contact.role}` : '',
+    contact.phone ? `TEL;TYPE=CELL:${contact.phone}` : '',
+    contact.secondaryPhone ? `TEL;TYPE=WORK:${contact.secondaryPhone}` : '',
+    contact.email ? `EMAIL:${contact.email}` : '',
+    contact.notes || contact.baseLocation
+      ? `NOTE:${[
+          contact.baseLocation ? `Base: ${contact.baseLocation}` : '',
+          contact.callsign ? `Callsign: ${contact.callsign}` : '',
+          contact.notes,
+        ]
+          .filter(Boolean)
+          .join(' | ')
+          .replace(/\n/g, '\\n')}`
+      : '',
+    'END:VCARD',
+  ].filter(Boolean);
+  return lines.join('\r\n');
+}
+
+export function useAppStore() {
+  const [state, setState] = useState<PersistedState>(loadState);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // Ignore storage quota errors in private browsing
+    }
+  }, [state]);
+
+  // --- Shopping List Actions ---
+  const addShoppingList = useCallback((name: string): string => {
+    const trimmed = name.trim();
+    const id = makeId('list');
+    if (!trimmed) return id;
+    setState((prev) => ({
+      ...prev,
+      shoppingLists: [
+        ...prev.shoppingLists,
+        { id, name: trimmed, createdAt: new Date().toISOString() },
+      ],
+    }));
+    return id;
+  }, []);
+
+  const deleteShoppingList = useCallback((listId: string) => {
+    setState((prev) => {
+      if (prev.shoppingLists.length <= 1) return prev;
+      return {
+        ...prev,
+        shoppingLists: prev.shoppingLists.filter((l) => l.id !== listId),
+        shoppingItems: prev.shoppingItems.filter((item) => item.listId !== listId),
+      };
+    });
+  }, []);
+
+  const addShoppingItem = useCallback(
+    (payload: {
+      listId: string;
+      name: string;
+      quantity?: string;
+      unit?: string;
+      category?: ShoppingCategory;
+      note?: string;
+      priority?: 'normal' | 'urgent';
+    }) => {
+      const trimmed = payload.name.trim();
+      if (!trimmed) return;
+      const newItem: ShoppingItem = {
+        id: makeId('item'),
+        listId: payload.listId,
+        name: trimmed,
+        quantity: (payload.quantity ?? '1').trim() || '1',
+        unit: (payload.unit ?? 'pcs').trim(),
+        category: payload.category ?? 'Other',
+        note: (payload.note ?? '').trim(),
+        checked: false,
+        priority: payload.priority ?? 'normal',
+        createdAt: new Date().toISOString(),
+      };
+      setState((prev) => ({
+        ...prev,
+        shoppingItems: [newItem, ...prev.shoppingItems],
+      }));
+    },
+    [],
+  );
+
+  const updateShoppingItem = useCallback(
+    (id: string, patch: Partial<Omit<ShoppingItem, 'id' | 'createdAt'>>) => {
+      setState((prev) => ({
+        ...prev,
+        shoppingItems: prev.shoppingItems.map((item) =>
+          item.id === id ? { ...item, ...patch } : item,
+        ),
+      }));
+    },
+    [],
+  );
+
+  const toggleShoppingItem = useCallback((id: string) => {
+    setState((prev) => ({
+      ...prev,
+      shoppingItems: prev.shoppingItems.map((item) =>
+        item.id === id
+          ? {
+              ...item,
+              checked: !item.checked,
+              checkedAt: !item.checked ? new Date().toISOString() : undefined,
+            }
+          : item,
+      ),
+    }));
+  }, []);
+
+  const deleteShoppingItem = useCallback((id: string) => {
+    setState((prev) => ({
+      ...prev,
+      shoppingItems: prev.shoppingItems.filter((item) => item.id !== id),
+    }));
+  }, []);
+
+  const clearCheckedItems = useCallback((listId: string) => {
+    setState((prev) => ({
+      ...prev,
+      shoppingItems: prev.shoppingItems.filter(
+        (item) => !(item.listId === listId && item.checked),
+      ),
+    }));
+  }, []);
+
+  const uncheckAllItems = useCallback((listId: string) => {
+    setState((prev) => ({
+      ...prev,
+      shoppingItems: prev.shoppingItems.map((item) =>
+        item.listId === listId ? { ...item, checked: false, checkedAt: undefined } : item,
+      ),
+    }));
+  }, []);
+
+  // --- Army CRM Actions ---
+  const addContact = useCallback(
+    (
+      payload: Omit<ArmyContact, 'id' | 'interactions' | 'createdAt' | 'updatedAt'>,
+    ): string => {
+      const id = makeId('cnt');
+      const now = new Date().toISOString();
+      const contact: ArmyContact = {
+        ...payload,
+        id,
+        interactions: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      setState((prev) => ({
+        ...prev,
+        contacts: [contact, ...prev.contacts],
+      }));
+      return id;
+    },
+    [],
+  );
+
+  const updateContact = useCallback(
+    (id: string, patch: Partial<Omit<ArmyContact, 'id' | 'createdAt'>>) => {
+      setState((prev) => ({
+        ...prev,
+        contacts: prev.contacts.map((c) =>
+          c.id === id ? { ...c, ...patch, updatedAt: new Date().toISOString() } : c,
+        ),
+      }));
+    },
+    [],
+  );
+
+  const deleteContact = useCallback((id: string) => {
+    setState((prev) => ({
+      ...prev,
+      contacts: prev.contacts.filter((c) => c.id !== id),
+    }));
+  }, []);
+
+  const togglePinContact = useCallback((id: string) => {
+    setState((prev) => ({
+      ...prev,
+      contacts: prev.contacts.map((c) =>
+        c.id === id ? { ...c, pinned: !c.pinned, updatedAt: new Date().toISOString() } : c,
+      ),
+    }));
+  }, []);
+
+  const addContactInteraction = useCallback(
+    (contactId: string, interaction: Omit<ContactInteraction, 'id' | 'createdAt'>) => {
+      const trimmed = interaction.summary.trim();
+      if (!trimmed) return;
+      const entry: ContactInteraction = {
+        id: makeId('int'),
+        type: interaction.type,
+        summary: trimmed,
+        createdAt: new Date().toISOString(),
+      };
+      setState((prev) => ({
+        ...prev,
+        contacts: prev.contacts.map((c) =>
+          c.id === contactId
+            ? {
+                ...c,
+                interactions: [entry, ...c.interactions],
+                updatedAt: new Date().toISOString(),
+              }
+            : c,
+        ),
+      }));
+    },
+    [],
+  );
+
+  const deleteContactInteraction = useCallback(
+    (contactId: string, interactionId: string) => {
+      setState((prev) => ({
+        ...prev,
+        contacts: prev.contacts.map((c) =>
+          c.id === contactId
+            ? {
+                ...c,
+                interactions: c.interactions.filter((i) => i.id !== interactionId),
+                updatedAt: new Date().toISOString(),
+              }
+            : c,
+        ),
+      }));
+    },
+    [],
+  );
+
+  // --- Settings & Data Portability ---
+  const updateSettings = useCallback((patch: Partial<AppSettings>) => {
+    setState((prev) => ({
+      ...prev,
+      settings: { ...prev.settings, ...patch },
+    }));
+  }, []);
+
+  const exportSnapshot = useCallback((): AppDataSnapshot => {
+    return {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      shoppingLists: state.shoppingLists,
+      shoppingItems: state.shoppingItems,
+      contacts: state.contacts,
+      settings: state.settings,
+    };
+  }, [state]);
+
+  const importSnapshot = useCallback((rawJson: string): { ok: boolean; message: string } => {
+    try {
+      const parsed = JSON.parse(rawJson) as Partial<AppDataSnapshot>;
+      if (!Array.isArray(parsed.shoppingLists) || !Array.isArray(parsed.contacts)) {
+        return { ok: false, message: 'Backup file format is invalid.' };
+      }
+      setState((prev) => ({
+        version: 1,
+        shoppingLists:
+          parsed.shoppingLists!.length > 0 ? parsed.shoppingLists! : prev.shoppingLists,
+        shoppingItems: Array.isArray(parsed.shoppingItems) ? parsed.shoppingItems : [],
+        contacts: parsed.contacts!,
+        settings: { ...prev.settings, ...(parsed.settings ?? {}) },
+      }));
+      return { ok: true, message: 'Backup restored successfully.' };
+    } catch {
+      return { ok: false, message: 'Could not read JSON backup file.' };
+    }
+  }, []);
+
+  const clearSampleData = useCallback(() => {
+    const now = new Date().toISOString();
+    setState((prev) => ({
+      ...prev,
+      shoppingLists: [{ id: 'list_main', name: 'Groceries', createdAt: now }],
+      shoppingItems: [],
+      contacts: [],
+    }));
+  }, []);
+
+  return {
+    shoppingLists: state.shoppingLists,
+    shoppingItems: state.shoppingItems,
+    contacts: state.contacts,
+    settings: state.settings,
+    addShoppingList,
+    deleteShoppingList,
+    addShoppingItem,
+    updateShoppingItem,
+    toggleShoppingItem,
+    deleteShoppingItem,
+    clearCheckedItems,
+    uncheckAllItems,
+    addContact,
+    updateContact,
+    deleteContact,
+    togglePinContact,
+    addContactInteraction,
+    deleteContactInteraction,
+    updateSettings,
+    exportSnapshot,
+    importSnapshot,
+    clearSampleData,
+  };
+}
+
+export type AppStore = ReturnType<typeof useAppStore>;
