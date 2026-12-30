@@ -7,6 +7,9 @@ import type {
   ShoppingCategory,
   ShoppingItem,
   ShoppingList,
+  TodoCategory,
+  TodoItem,
+  TodoPriority,
 } from '../types/models';
 
 const STORAGE_KEY = 'lifeapp_duo_state_v1';
@@ -15,6 +18,7 @@ interface PersistedState {
   version: number;
   shoppingLists: ShoppingList[];
   shoppingItems: ShoppingItem[];
+  todos: TodoItem[];
   contacts: ArmyContact[];
   settings: AppSettings;
 }
@@ -266,6 +270,59 @@ function createInitialState(): PersistedState {
         updatedAt: now,
       },
     ],
+    todos: [
+      {
+        id: 'todo_1',
+        title: 'Confirm reserve dates with Capt. Daniel',
+        note: 'Send availability window before 18:00',
+        category: 'Army',
+        priority: 'high',
+        dueDate: offsetDate(0),
+        completed: false,
+        createdAt: now,
+      },
+      {
+        id: 'todo_2',
+        title: 'Check replacement vest harness at Depot 4',
+        note: 'Call Omer 30 mins prior',
+        category: 'Army',
+        priority: 'normal',
+        dueDate: offsetDate(1),
+        completed: false,
+        createdAt: now,
+      },
+      {
+        id: 'todo_3',
+        title: 'Pick up dry cleaning & drop off package',
+        note: 'Closes at 19:00',
+        category: 'Errands',
+        priority: 'normal',
+        dueDate: offsetDate(0),
+        completed: false,
+        createdAt: now,
+      },
+      {
+        id: 'todo_4',
+        title: 'Review monthly bills & receipts',
+        note: '',
+        category: 'Admin',
+        priority: 'low',
+        dueDate: offsetDate(4),
+        completed: false,
+        createdAt: now,
+      },
+      {
+        id: 'todo_5',
+        title: 'Pack charger & headlamp in base bag',
+        note: '',
+        category: 'Personal',
+        priority: 'normal',
+        dueDate: '',
+        completed: true,
+        createdAt: now,
+        completedAt: now,
+      },
+    ],
     settings: {
       theme: 'system',
       defaultModule: 'shopping',
@@ -290,6 +347,7 @@ function loadState(): PersistedState {
       shoppingItems: Array.isArray(parsed.shoppingItems)
         ? parsed.shoppingItems
         : fallback.shoppingItems,
+      todos: Array.isArray(parsed.todos) ? parsed.todos : fallback.todos,
       contacts: Array.isArray(parsed.contacts) ? parsed.contacts : fallback.contacts,
       settings: { ...fallback.settings, ...(parsed.settings ?? {}) },
     };
@@ -553,6 +611,74 @@ export function useAppStore() {
     [],
   );
 
+  // --- To-Do List Actions ---
+  const addTodo = useCallback(
+    (payload: {
+      title: string;
+      note?: string;
+      category?: TodoCategory;
+      priority?: TodoPriority;
+      dueDate?: string;
+    }) => {
+      const trimmed = payload.title.trim();
+      if (!trimmed) return;
+      const item: TodoItem = {
+        id: makeId('todo'),
+        title: trimmed,
+        note: (payload.note ?? '').trim(),
+        category: payload.category ?? 'Personal',
+        priority: payload.priority ?? 'normal',
+        dueDate: (payload.dueDate ?? '').trim(),
+        completed: false,
+        createdAt: new Date().toISOString(),
+      };
+      setState((prev) => ({
+        ...prev,
+        todos: [item, ...prev.todos],
+      }));
+    },
+    [],
+  );
+
+  const updateTodo = useCallback(
+    (id: string, patch: Partial<Omit<TodoItem, 'id' | 'createdAt'>>) => {
+      setState((prev) => ({
+        ...prev,
+        todos: prev.todos.map((t) => (t.id === id ? { ...t, ...patch } : t)),
+      }));
+    },
+    [],
+  );
+
+  const toggleTodo = useCallback((id: string) => {
+    setState((prev) => ({
+      ...prev,
+      todos: prev.todos.map((t) =>
+        t.id === id
+          ? {
+              ...t,
+              completed: !t.completed,
+              completedAt: !t.completed ? new Date().toISOString() : undefined,
+            }
+          : t,
+      ),
+    }));
+  }, []);
+
+  const deleteTodo = useCallback((id: string) => {
+    setState((prev) => ({
+      ...prev,
+      todos: prev.todos.filter((t) => t.id !== id),
+    }));
+  }, []);
+
+  const clearCompletedTodos = useCallback(() => {
+    setState((prev) => ({
+      ...prev,
+      todos: prev.todos.filter((t) => !t.completed),
+    }));
+  }, []);
+
   // --- Settings & Data Portability ---
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
     setState((prev) => ({
@@ -567,6 +693,7 @@ export function useAppStore() {
       exportedAt: new Date().toISOString(),
       shoppingLists: state.shoppingLists,
       shoppingItems: state.shoppingItems,
+      todos: state.todos,
       contacts: state.contacts,
       settings: state.settings,
     };
@@ -583,6 +710,7 @@ export function useAppStore() {
         shoppingLists:
           parsed.shoppingLists!.length > 0 ? parsed.shoppingLists! : prev.shoppingLists,
         shoppingItems: Array.isArray(parsed.shoppingItems) ? parsed.shoppingItems : [],
+        todos: Array.isArray(parsed.todos) ? parsed.todos : prev.todos,
         contacts: parsed.contacts!,
         settings: { ...prev.settings, ...(parsed.settings ?? {}) },
       }));
@@ -598,6 +726,7 @@ export function useAppStore() {
       ...prev,
       shoppingLists: [{ id: 'list_main', name: 'Groceries', createdAt: now }],
       shoppingItems: [],
+      todos: [],
       contacts: [],
     }));
   }, []);
@@ -605,6 +734,7 @@ export function useAppStore() {
   return {
     shoppingLists: state.shoppingLists,
     shoppingItems: state.shoppingItems,
+    todos: state.todos,
     contacts: state.contacts,
     settings: state.settings,
     addShoppingList,
@@ -615,6 +745,11 @@ export function useAppStore() {
     deleteShoppingItem,
     clearCheckedItems,
     uncheckAllItems,
+    addTodo,
+    updateTodo,
+    toggleTodo,
+    deleteTodo,
+    clearCompletedTodos,
     addContact,
     updateContact,
     deleteContact,

@@ -1,4 +1,4 @@
-export type AppModuleId = 'shopping' | 'crm' | 'duo-split' | 'settings';
+export type AppModuleId = 'shopping' | 'todos' | 'crm' | 'duo-split' | 'settings';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
 
@@ -109,9 +109,33 @@ export interface ArmyContact {
   updatedAt: string;
 }
 
+export type TodoCategory = 'Personal' | 'Army' | 'Errands' | 'Admin' | 'Other';
+
+export const TODO_CATEGORIES: readonly TodoCategory[] = [
+  'Personal',
+  'Army',
+  'Errands',
+  'Admin',
+  'Other',
+] as const;
+
+export type TodoPriority = 'low' | 'normal' | 'high';
+
+export interface TodoItem {
+  id: string;
+  title: string;
+  note: string;
+  category: TodoCategory;
+  priority: TodoPriority;
+  dueDate: string; // YYYY-MM-DD or ''
+  completed: boolean;
+  createdAt: string;
+  completedAt?: string;
+}
+
 export interface AppSettings {
   theme: ThemePreference;
-  defaultModule: 'shopping' | 'crm' | 'duo-split';
+  defaultModule: 'shopping' | 'todos' | 'crm' | 'duo-split';
   compactDensity: boolean;
   showCheckedItems: boolean;
 }
@@ -121,6 +145,7 @@ export interface AppDataSnapshot {
   exportedAt: string;
   shoppingLists: ShoppingList[];
   shoppingItems: ShoppingItem[];
+  todos: TodoItem[];
   contacts: ArmyContact[];
   settings: AppSettings;
 }

@@ -1,13 +1,23 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { DuoNavigation } from './components/DuoNavigation';
 import { ThemeProvider, useTheme } from './context/ThemeContext';
 import { useDuoLayout } from './hooks/useDuoLayout';
 import { ArmyCrmModule } from './modules/crm/ArmyCrmModule';
 import { SettingsModule } from './modules/settings/SettingsModule';
 import { ShoppingModule } from './modules/shopping/ShoppingModule';
+import { TodoModule } from './modules/todos/TodoModule';
 import { useAppStore, type AppStore } from './store/useAppStore';
+import { FONT_SANS, RADII } from './theme/tokens';
 import type { AppModuleId } from './types/models';
+
+type SplitPaneModule = 'shopping' | 'todos' | 'crm';
+
+const SPLIT_OPTIONS: ReadonlyArray<{ id: SplitPaneModule; label: string }> = [
+  { id: 'shopping', label: 'Shopping' },
+  { id: 'todos', label: 'To-Do' },
+  { id: 'crm', label: 'Contacts' },
+];
 
 function todayIso(): string {
   const d = new Date();
@@ -22,9 +32,11 @@ const AppShell: React.FC<{ store: AppStore }> = ({ store }) => {
   const [activeModule, setActiveModule] = useState<AppModuleId>(
     store.settings.defaultModule,
   );
-  const [lastSingleModule, setLastSingleModule] = useState<'shopping' | 'crm'>(
+  const [lastSingleModule, setLastSingleModule] = useState<SplitPaneModule>(
     'shopping',
   );
+  const [leftSplitModule, setLeftSplitModule] = useState<SplitPaneModule>('todos');
+  const [rightSplitModule, setRightSplitModule] = useState<SplitPaneModule>('crm');
 
   // If iPhone Duo folds shut while in Duo Split mode, seamlessly fall back to last focused module
   useEffect(() => {
@@ -34,7 +46,7 @@ const AppShell: React.FC<{ store: AppStore }> = ({ store }) => {
   }, [layout.isDualPane, activeModule, lastSingleModule]);
 
   const handleSelectModule = (mod: AppModuleId) => {
-    if (mod === 'shopping' || mod === 'crm') {
+    if (mod === 'shopping' || mod === 'todos' || mod === 'crm') {
       setLastSingleModule(mod);
     }
     setActiveModule(mod);
@@ -45,6 +57,11 @@ const AppShell: React.FC<{ store: AppStore }> = ({ store }) => {
     [store.shoppingItems],
   );
 
+  const activeTodoCount = useMemo(
+    () => store.todos.filter((t) => !t.completed).length,
+    [store.todos],
+  );
+
   const dueFollowUpCount = useMemo(() => {
     const today = todayIso();
     return store.contacts.filter(
@@ -52,12 +69,80 @@ const AppShell: React.FC<{ store: AppStore }> = ({ store }) => {
     ).length;
   }, [store.contacts]);
 
+  const renderSplitPane = (mod: SplitPaneModule) => {
+    if (mod === 'shopping') {
+      return <ShoppingModule store={store} layout={layout} embeddedCompact />;
+    }
+    if (mod === 'todos') {
+      return <TodoModule store={store} layout={layout} embeddedCompact />;
+    }
+    return <ArmyCrmModule store={store} layout={layout} embeddedCompact />;
+  };
+
+  const renderSplitBar = (
+    side: 'left' | 'right',
+    current: SplitPaneModule,
+    onChange: (next: SplitPaneModule) => void,
+  ) => (
+    <View
+      style={[
+        styles.splitBar,
+        {
+          backgroundColor: theme.railBg,
+          borderBottomColor: theme.border,
+        },
+      ]}
+    >
+      {SPLIT_OPTIONS.map((opt) => {
+        const active = current === opt.id;
+        return (
+          <Pressable
+            key={opt.id}
+            nativeID={`duo-split-${side}-${opt.id}`}
+            onPress={() => onChange(opt.id)}
+            style={({ pressed }) => [
+              styles.splitBarPill,
+              {
+                backgroundColor: active ? theme.surface : 'transparent',
+                borderColor: active ? theme.border : 'transparent',
+                opacity: pressed ? 0.75 : 1,
+              },
+            ]}
+          >
+            <Text
+              style={[
+                styles.splitBarText,
+                {
+                  color: active ? theme.ink : theme.inkMuted,
+                  fontWeight: active ? '600' : '500',
+                },
+              ]}
+            >
+              {opt.label}
+            </Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+
   const renderMainContent = () => {
     if (activeModule === 'duo-split' && layout.isDualPane) {
       return (
         <View style={styles.duoSplitContainer}>
-          <View style={{ width: layout.leftPaneWidth, height: '100%', flexShrink: 0 }}>
-            <ShoppingModule store={store} layout={layout} embeddedCompact />
+          <View
+            style={{
+              width: layout.leftPaneWidth,
+              height: '100%',
+              flexGrow: 0,
+              flexShrink: 0,
+              overflow: 'hidden',
+            }}
+          >
+            {renderSplitBar('left', leftSplitModule, setLeftSplitModule)}
+            <View style={{ flex: 1, minHeight: 0 }}>
+              {renderSplitPane(leftSplitModule)}
+            </View>
           </View>
           <View
             style={[
@@ -68,11 +153,18 @@ const AppShell: React.FC<{ store: AppStore }> = ({ store }) => {
               },
             ]}
           />
-          <View style={{ flex: 1, height: '100%' }}>
-            <ArmyCrmModule store={store} layout={layout} embeddedCompact />
+          <View style={{ flex: 1, minWidth: 0, height: '100%', overflow: 'hidden' }}>
+            {renderSplitBar('right', rightSplitModule, setRightSplitModule)}
+            <View style={{ flex: 1, minHeight: 0 }}>
+              {renderSplitPane(rightSplitModule)}
+            </View>
           </View>
         </View>
       );
+    }
+
+    if (activeModule === 'todos') {
+      return <TodoModule store={store} layout={layout} />;
     }
 
     if (activeModule === 'crm') {
@@ -105,6 +197,7 @@ const AppShell: React.FC<{ store: AppStore }> = ({ store }) => {
           onSelectModule={handleSelectModule}
           layout={layout}
           pendingShoppingCount={pendingShoppingCount}
+          activeTodoCount={activeTodoCount}
           dueFollowUpCount={dueFollowUpCount}
         />
       )}
@@ -119,6 +212,7 @@ const AppShell: React.FC<{ store: AppStore }> = ({ store }) => {
           onSelectModule={handleSelectModule}
           layout={layout}
           pendingShoppingCount={pendingShoppingCount}
+          activeTodoCount={activeTodoCount}
           dueFollowUpCount={dueFollowUpCount}
         />
       )}
@@ -159,6 +253,28 @@ const styles = StyleSheet.create({
   foldSeam: {
     height: '100%',
     flexShrink: 0,
+  },
+  splitBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderBottomWidth: 1,
+    flexShrink: 0,
+  },
+  splitBarPill: {
+    flex: 1,
+    height: 27,
+    borderRadius: RADII.xs,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    cursor: 'pointer',
+  },
+  splitBarText: {
+    fontFamily: FONT_SANS,
+    fontSize: 12,
   },
 });
 

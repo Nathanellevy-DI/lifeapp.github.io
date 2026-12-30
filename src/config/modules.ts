@@ -24,6 +24,12 @@ export const APP_MODULES: readonly AppModuleDefinition[] = [
     description: 'Groceries, base supplies, and quick store check-off',
   },
   {
+    id: 'todos',
+    label: 'To-Do List',
+    shortLabel: 'To-Do',
+    description: 'Daily tasks, deadlines, and priority checklist',
+  },
+  {
     id: 'crm',
     label: 'Army CRM',
     shortLabel: 'Contacts',
@@ -33,7 +39,7 @@ export const APP_MODULES: readonly AppModuleDefinition[] = [
     id: 'duo-split',
     label: 'Duo Split',
     shortLabel: 'Duo',
-    description: 'Shopping and Army CRM side by side across the fold',
+    description: 'View two modules side by side across the fold',
     dualPaneOnly: true,
   },
   {

@@ -411,7 +411,7 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
                   Start with an empty workspace
                 </Text>
                 <Text style={[styles.rowDesc, { color: theme.inkSecondary }]}>
-                  Clears starter shopping items and sample army contacts
+                  Clears starter shopping items, tasks, and sample army contacts
                 </Text>
               </View>
               {confirmReset ? (

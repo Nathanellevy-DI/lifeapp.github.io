@@ -2,6 +2,7 @@ import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import {
   Columns2,
+  ListTodo,
   Settings,
   ShoppingBag,
   Users,
@@ -17,6 +18,7 @@ interface DuoNavigationProps {
   onSelectModule: (module: AppModuleId) => void;
   layout: DuoLayoutState;
   pendingShoppingCount: number;
+  activeTodoCount: number;
   dueFollowUpCount: number;
 }
 
@@ -24,6 +26,8 @@ function renderIcon(id: AppModuleId, color: string, size: number) {
   switch (id) {
     case 'shopping':
       return <ShoppingBag size={size} color={color} strokeWidth={1.85} />;
+    case 'todos':
+      return <ListTodo size={size} color={color} strokeWidth={1.85} />;
     case 'crm':
       return <Users size={size} color={color} strokeWidth={1.85} />;
     case 'duo-split':
@@ -43,6 +47,7 @@ export const DuoNavigation: React.FC<DuoNavigationProps> = ({
   onSelectModule,
   layout,
   pendingShoppingCount,
+  activeTodoCount,
   dueFollowUpCount,
 }) => {
   const { theme } = useTheme();
@@ -53,6 +58,7 @@ export const DuoNavigation: React.FC<DuoNavigationProps> = ({
 
   const getBadgeCount = (id: AppModuleId): number => {
     if (id === 'shopping') return pendingShoppingCount;
+    if (id === 'todos') return activeTodoCount;
     if (id === 'crm') return dueFollowUpCount;
     return 0;
   };
