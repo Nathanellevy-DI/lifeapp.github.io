@@ -467,7 +467,7 @@ function createInitialState(): PersistedState {
         name: 'Meal & Shop',
         role: 'Groceries & Cost-Smart Meals',
         provider: 'openrouter',
-        modelId: 'z-ai/glm-5.3:free',
+        modelId: 'google/gemma-4-31b-it:free',
         systemPrompt:
           'You plan affordable, high-protein meals and gear restocks, and directly add needed items with quantities to the Shopping List.',
         trainingRules: [
@@ -493,6 +493,21 @@ function createInitialState(): PersistedState {
         enabled: true,
         createdAt: now,
       },
+      {
+        id: 'agent_omni',
+        name: 'Omni Router',
+        role: 'Auto-Free Multi-Provider Agent',
+        provider: 'omniroute',
+        modelId: 'auto/cheap',
+        systemPrompt:
+          'You are a versatile daily co-pilot routed through OmniRoute (or the fastest available free model). Answer concisely and take direct actions in the app when asked.',
+        trainingRules: [
+          'Keep replies tight and actionable (3–5 short lines).',
+        ],
+        scopes: ['finance', 'shopping', 'todos', 'crm'],
+        enabled: true,
+        createdAt: now,
+      },
     ],
     settings: {
       theme: 'system',
@@ -502,7 +517,11 @@ function createInitialState(): PersistedState {
       showCheckedItems: true,
       currency: 'ILS',
       savingsTargetPercent: 20,
+      omniRouteBaseUrl: '',
+      omniRouteApiKey: '',
+      omniRouteSyncedModels: [],
       geminiApiKey: '',
+      groqApiKey: '',
       openRouterApiKey: '',
       customApiBaseUrl: '',
       customApiKey: '',

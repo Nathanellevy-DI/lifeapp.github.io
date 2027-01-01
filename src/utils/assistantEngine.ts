@@ -283,6 +283,135 @@ export async function testOpenRouterConnection(
   }
 }
 
+export function normalizeOmniRouteBase(rawUrl: string): string {
+  let clean = rawUrl.trim().replace(/\/+$/, '');
+  if (!clean) return '';
+  clean = clean.replace(/\/chat\/completions$/i, '').replace(/\/models$/i, '');
+  if (!/\/v\d+$/i.test(clean)) {
+    clean = `${clean}/v1`;
+  }
+  return clean;
+}
+
+export async function testOmniRouteConnection(
+  baseUrl: string,
+  apiKey: string,
+): Promise<{ ok: boolean; message: string; models: string[] }> {
+  const base = normalizeOmniRouteBase(baseUrl);
+  if (!base) {
+    return {
+      ok: false,
+      message: 'Enter your OmniRoute URL (e.g. https://omni.yourdomain.com/v1).',
+      models: [],
+    };
+  }
+  const trimmedKey = apiKey.trim();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(trimmedKey ? { Authorization: `Bearer ${trimmedKey}` } : {}),
+  };
+
+  try {
+    const modelsRes = await fetch(`${base}/models`, {
+      method: 'GET',
+      headers,
+    });
+    const modelsData = (await modelsRes.json().catch(() => ({}))) as {
+      data?: Array<{ id?: string }>;
+      error?: { message?: string };
+    };
+    if (modelsRes.ok && Array.isArray(modelsData.data)) {
+      const ids = modelsData.data
+        .map((m) => (typeof m.id === 'string' ? m.id.trim() : ''))
+        .filter(Boolean)
+        .slice(0, 80);
+      return {
+        ok: true,
+        message:
+          ids.length > 0
+            ? `Connected · ${ids.length} live OmniRoute models synced`
+            : 'Connected to OmniRoute (using auto combos)',
+        models: ids,
+      };
+    }
+
+    // Fallback check against /chat/completions if /models is restricted
+    const chatRes = await fetch(`${base}/chat/completions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: 'auto',
+        messages: [{ role: 'user', content: 'Reply with OK.' }],
+        max_tokens: 16,
+      }),
+    });
+    const chatData = (await chatRes.json().catch(() => ({}))) as OpenAIChatResponse;
+    if (chatRes.ok && extractOpenAIText(chatData)) {
+      return {
+        ok: true,
+        message: 'Connected to OmniRoute (auto router ready)',
+        models: [],
+      };
+    }
+
+    return {
+      ok: false,
+      message:
+        modelsData.error?.message ||
+        chatData.error?.message ||
+        `HTTP ${modelsRes.status} — Check URL, API key, or CORS`,
+      models: [],
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message:
+        err instanceof Error
+          ? `${err.message} (make sure OmniRoute is reachable over HTTPS from iPhone)`
+          : 'Network / CORS error',
+      models: [],
+    };
+  }
+}
+
+export async function testGroqConnection(
+  apiKey: string,
+): Promise<{ ok: boolean; message: string }> {
+  const trimmed = apiKey.trim();
+  if (!trimmed) {
+    return { ok: false, message: 'Enter a Groq API key first.' };
+  }
+  try {
+    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${trimmed}`,
+      },
+      body: JSON.stringify({
+        model: 'openai/gpt-oss-20b',
+        messages: [{ role: 'user', content: 'Reply with OK.' }],
+        max_tokens: 16,
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as OpenAIChatResponse;
+    if (res.ok && extractOpenAIText(data)) {
+      return { ok: true, message: 'Connected (Groq Free Tier · gpt-oss-20b)' };
+    }
+    return {
+      ok: false,
+      message: data.error?.message
+        ? `HTTP ${res.status} — ${data.error.message}`
+        : `HTTP ${res.status}`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : 'Network error',
+    };
+  }
+}
+
 interface StructuredAction {
   type: 'add_expense' | 'add_income' | 'add_shopping' | 'add_todo';
   amount?: number;
@@ -626,6 +755,7 @@ async function callOpenAICompatible(
 
 /**
  * Executes a single specialized agent (used for both 1-on-1 agent chat and parallel Crew Dispatch).
+ * Supports OmniRoute Gateway, Gemini, Groq, OpenRouter, and Custom endpoints with automatic free-tier fallback.
  */
 export async function runAgentMission(
   agent: AgentProfile,
@@ -636,87 +766,127 @@ export async function runAgentMission(
   const started = Date.now();
   const systemInstruction = buildSystemInstruction(store, agent);
 
+  const omniRouteBase = normalizeOmniRouteBase(
+    store.settings.omniRouteBaseUrl ?? '',
+  );
+  const omniRouteKey = store.settings.omniRouteApiKey?.trim() || '';
   const geminiKey = store.settings.geminiApiKey?.trim() || '';
+  const groqKey = store.settings.groqApiKey?.trim() || '';
   const openRouterKey = store.settings.openRouterApiKey?.trim() || '';
   const customBase = store.settings.customApiBaseUrl?.trim() || '';
   const customKey = store.settings.customApiKey?.trim() || '';
 
-  let result: { ok: boolean; rawText: string; usedModel: string };
-  let fallbackNotice = '';
-
-  if (agent.provider === 'gemini') {
-    if (!geminiKey) {
-      return {
-        ok: false,
-        text: 'Add your Gemini API key in Settings to run this agent.',
-        usedModel: agent.modelId,
-        elapsedMs: Date.now() - started,
-        actionsApplied: 0,
-      };
+  const runProvider = async (
+    provider: AgentProfile['provider'],
+    modelId: string,
+  ): Promise<{ ok: boolean; rawText: string; usedModel: string } | null> => {
+    if (provider === 'omniroute') {
+      if (!omniRouteBase) return null;
+      return callOpenAICompatible(
+        `${omniRouteBase}/chat/completions`,
+        omniRouteKey,
+        modelId || 'auto/cheap',
+        systemInstruction,
+        prompt,
+        history,
+      );
     }
-    result = await callGeminiModel(
-      geminiKey,
-      agent.modelId || 'gemini-3.8-flash',
-      systemInstruction,
-      prompt,
-      history,
-    );
-  } else if (agent.provider === 'openrouter') {
-    if (openRouterKey) {
-      result = await callOpenAICompatible(
+    if (provider === 'gemini') {
+      if (!geminiKey) return null;
+      return callGeminiModel(
+        geminiKey,
+        modelId || 'gemini-3.8-flash',
+        systemInstruction,
+        prompt,
+        history,
+      );
+    }
+    if (provider === 'groq') {
+      if (!groqKey) return null;
+      return callOpenAICompatible(
+        'https://api.groq.com/openai/v1/chat/completions',
+        groqKey,
+        modelId || 'openai/gpt-oss-120b',
+        systemInstruction,
+        prompt,
+        history,
+      );
+    }
+    if (provider === 'openrouter') {
+      if (!openRouterKey) return null;
+      return callOpenAICompatible(
         'https://openrouter.ai/api/v1/chat/completions',
         openRouterKey,
-        agent.modelId || 'openrouter/free',
+        modelId || 'openrouter/free',
         systemInstruction,
         prompt,
         history,
         {
           'HTTP-Referer':
-            typeof window !== 'undefined' ? window.location.origin : 'https://lifeapp.github.io',
+            typeof window !== 'undefined'
+              ? window.location.origin
+              : 'https://lifeapp.github.io',
           'X-Title': 'LifeApp',
         },
       );
-    } else if (geminiKey) {
-      // Seamless fallback so the starter crew works immediately with just a Gemini key!
-      result = await callGeminiModel(
-        geminiKey,
-        'gemini-3.8-flash',
-        systemInstruction,
-        prompt,
-        history,
-      );
-      fallbackNotice = `\n\n(Ran on ${result.usedModel} — add a free OpenRouter key in Settings to run ${agent.modelId})`;
-    } else {
-      return {
-        ok: false,
-        text: `Add a free OpenRouter key (or Gemini key) in Settings to run ${agent.modelId}.`,
-        usedModel: agent.modelId,
-        elapsedMs: Date.now() - started,
-        actionsApplied: 0,
-      };
     }
-  } else {
-    // Custom OpenAI-compatible endpoint (Groq, Moonshot direct, Ollama, etc.)
-    if (!customBase) {
-      return {
-        ok: false,
-        text: 'Set a Custom API Base URL in Settings (e.g. https://api.groq.com/openai/v1) for this agent.',
-        usedModel: agent.modelId,
-        elapsedMs: Date.now() - started,
-        actionsApplied: 0,
-      };
-    }
+    if (!customBase) return null;
     const url = customBase.endsWith('/chat/completions')
       ? customBase
       : `${customBase.replace(/\/+$/, '')}/chat/completions`;
-    result = await callOpenAICompatible(
+    return callOpenAICompatible(
       url,
       customKey,
-      agent.modelId,
+      modelId,
       systemInstruction,
       prompt,
       history,
     );
+  };
+
+  // 1. Try the agent's primary provider first
+  let result = await runProvider(agent.provider, agent.modelId);
+  let fallbackNotice = '';
+  const primaryMissing = result === null;
+
+  // 2. OmniRoute-style free-tier stacking fallback if primary isn't configured or hits rate limit/error
+  if (!result || !result.ok) {
+    const primaryErr = result?.rawText;
+    const fallbackOrder: Array<{
+      provider: AgentProfile['provider'];
+      modelId: string;
+    }> = [
+      { provider: 'omniroute', modelId: 'auto/cheap' },
+      { provider: 'gemini', modelId: 'gemini-3.8-flash' },
+      { provider: 'groq', modelId: 'openai/gpt-oss-120b' },
+      { provider: 'openrouter', modelId: 'openrouter/free' },
+    ];
+
+    for (const candidate of fallbackOrder) {
+      if (candidate.provider === agent.provider) continue;
+      const attempt = await runProvider(candidate.provider, candidate.modelId);
+      if (attempt && attempt.ok) {
+        result = attempt;
+        fallbackNotice = primaryMissing
+          ? `\n\n(Auto-routed via ${attempt.usedModel} — configure ${agent.provider} in Settings to run ${agent.modelId})`
+          : `\n\n(Fallback via ${attempt.usedModel} after ${agent.provider} error)`;
+        break;
+      }
+    }
+
+    if (!result) {
+      return {
+        ok: false,
+        text: `Configure ${agent.provider} (or connect OmniRoute, Gemini, Groq, or OpenRouter) in Settings to run ${agent.modelId}.`,
+        usedModel: agent.modelId,
+        elapsedMs: Date.now() - started,
+        actionsApplied: 0,
+      };
+    }
+
+    if (!result.ok && primaryErr) {
+      result = { ...result, rawText: primaryErr };
+    }
   }
 
   const elapsedMs = Date.now() - started;
@@ -764,7 +934,9 @@ export async function runAssistantCommand(
   const currency = store.settings.currency ?? 'ILS';
   const monthKey = getMonthKey(todayIso());
   const hasAnyKey = Boolean(
-    store.settings.geminiApiKey?.trim() ||
+    store.settings.omniRouteBaseUrl?.trim() ||
+      store.settings.geminiApiKey?.trim() ||
+      store.settings.groqApiKey?.trim() ||
       store.settings.openRouterApiKey?.trim() ||
       store.settings.customApiBaseUrl?.trim(),
   );
@@ -780,7 +952,7 @@ export async function runAssistantCommand(
         '• To-Do: "todo call dentist tomorrow high"',
         '• Army CRM: "find Omer" or "log Daniel confirmed pickup"',
         '',
-        'Or pick any specialist in the Crew bar (or Dispatch multiple agents in parallel) to chat naturally with Gemini, Kimi K2.5/K3, GLM 5.3, or Nemotron.',
+        'Or pick any specialist in the Crew bar (or Dispatch multiple agents in parallel) via OmniRoute, Gemini, Groq, OpenRouter (Gemma 4 / Nemotron / Kimi), or Custom endpoints.',
       ].join('\n'),
     };
   }
@@ -1010,18 +1182,30 @@ export async function runAssistantCommand(
 
   // 8. If an active Agent OR any AI key is configured, route through the multi-provider agent engine!
   if (hasAnyKey) {
+    const defaultProvider: AgentProfile['provider'] = store.settings.omniRouteBaseUrl?.trim()
+      ? 'omniroute'
+      : store.settings.geminiApiKey?.trim()
+        ? 'gemini'
+        : store.settings.groqApiKey?.trim()
+          ? 'groq'
+          : store.settings.openRouterApiKey?.trim()
+            ? 'openrouter'
+            : 'custom';
+    const defaultModel =
+      defaultProvider === 'omniroute'
+        ? 'auto/cheap'
+        : defaultProvider === 'gemini'
+          ? 'gemini-3.8-flash'
+          : defaultProvider === 'groq'
+            ? 'openai/gpt-oss-120b'
+            : 'openrouter/free';
+
     const selectedAgent: AgentProfile = activeAgent ?? {
       id: 'default_assistant',
       name: 'LifeApp Assistant',
       role: 'General Assistant',
-      provider: store.settings.geminiApiKey?.trim()
-        ? 'gemini'
-        : store.settings.openRouterApiKey?.trim()
-          ? 'openrouter'
-          : 'custom',
-      modelId: store.settings.geminiApiKey?.trim()
-        ? 'gemini-3.8-flash'
-        : 'openrouter/free',
+      provider: defaultProvider,
+      modelId: defaultModel,
       systemPrompt:
         'You are a concise, practical personal assistant inside LifeApp on iPhone Duo.',
       trainingRules: [],

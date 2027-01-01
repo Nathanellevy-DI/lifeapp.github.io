@@ -140,7 +140,9 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
   if (!open) return null;
 
   const connectedProviders: string[] = [];
+  if (store.settings.omniRouteBaseUrl?.trim()) connectedProviders.push('OmniRoute');
   if (store.settings.geminiApiKey?.trim()) connectedProviders.push('Gemini');
+  if (store.settings.groqApiKey?.trim()) connectedProviders.push('Groq');
   if (store.settings.openRouterApiKey?.trim()) connectedProviders.push('OpenRouter');
   if (store.settings.customApiBaseUrl?.trim()) connectedProviders.push('Custom');
 
@@ -232,14 +234,23 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
     setCreatingAgent(true);
     setDraftName('');
     setDraftRole('');
-    setDraftProvider(
-      store.settings.openRouterApiKey?.trim() ? 'openrouter' : 'gemini',
-    );
-    setDraftModelId(
-      store.settings.openRouterApiKey?.trim()
-        ? 'z-ai/glm-5.3:free'
-        : 'gemini-3.8-flash',
-    );
+    const nextProvider: AIProviderId = store.settings.omniRouteBaseUrl?.trim()
+      ? 'omniroute'
+      : store.settings.groqApiKey?.trim()
+        ? 'groq'
+        : store.settings.openRouterApiKey?.trim()
+          ? 'openrouter'
+          : 'gemini';
+    const nextModel =
+      nextProvider === 'omniroute'
+        ? 'auto/cheap'
+        : nextProvider === 'groq'
+          ? 'openai/gpt-oss-120b'
+          : nextProvider === 'openrouter'
+            ? 'google/gemma-4-31b-it:free'
+            : 'gemini-3.8-flash';
+    setDraftProvider(nextProvider);
+    setDraftModelId(nextModel);
     setDraftPrompt(
       'You are a focused specialist assistant. Keep advice concise, concrete, and tailored to the user’s live data.',
     );
@@ -343,9 +354,22 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
     : undefined;
 
   const renderCrewTrainerForm = () => {
-    const filteredPresets = MODEL_PRESETS.filter(
-      (p) => draftProvider === 'custom' || p.provider === draftProvider,
+    const basePresets = MODEL_PRESETS.filter(
+      (p) => p.provider === draftProvider,
     );
+    const syncedOmniPresets =
+      draftProvider === 'omniroute'
+        ? (store.settings.omniRouteSyncedModels ?? [])
+            .filter((id) => !basePresets.some((bp) => bp.id === id))
+            .map((id) => ({
+              id,
+              label: id,
+              provider: 'omniroute' as AIProviderId,
+              freeTier: true,
+              note: 'Live synced from your OmniRoute gateway',
+            }))
+        : [];
+    const filteredPresets = [...basePresets, ...syncedOmniPresets];
 
     return (
       <ScrollView
@@ -420,7 +444,9 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
           <View style={styles.chipWrapRow}>
             {(
               [
+                { id: 'omniroute', label: 'OmniRoute' },
                 { id: 'gemini', label: 'Gemini' },
+                { id: 'groq', label: 'Groq' },
                 { id: 'openrouter', label: 'OpenRouter' },
                 { id: 'custom', label: 'Custom URL' },
               ] as const
@@ -501,7 +527,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
           <TextInput
             value={draftModelId}
             onChangeText={setDraftModelId}
-            placeholder="e.g. moonshotai/kimi-k2.5 or z-ai/glm-5.3:free"
+            placeholder="e.g. auto/cheap, openai/gpt-oss-120b, or google/gemma-4-31b-it:free"
             placeholderTextColor={theme.inkMuted}
             autoCapitalize="none"
             autoCorrect={false}
@@ -1118,9 +1144,13 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
               <View style={styles.crewList}>
                 {store.agents.map((agent) => {
                   const isFree =
+                    agent.provider === 'omniroute' ||
                     agent.provider === 'gemini' ||
+                    agent.provider === 'groq' ||
                     agent.modelId.includes(':free') ||
-                    agent.modelId === 'openrouter/free';
+                    agent.modelId === 'openrouter/free' ||
+                    agent.modelId === 'kilo-auto/free' ||
+                    agent.modelId === 'moonshotai/kimi-k3.1-pro';
                   return (
                     <View
                       key={agent.id}
@@ -1240,52 +1270,55 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
                 })}
               </View>
 
-              {!store.settings.openRouterApiKey?.trim() && (
-                <View
-                  style={[
-                    styles.providerHintBox,
-                    {
-                      backgroundColor: theme.surface,
-                      borderColor: theme.border,
-                    },
-                  ]}
-                >
-                  <Text style={[styles.providerHintTitle, { color: theme.ink }]}>
-                    Unlock Kimi K2.5 / K3 &amp; Free Open Models
-                  </Text>
-                  <Text
+              {!store.settings.omniRouteBaseUrl?.trim() &&
+                !store.settings.openRouterApiKey?.trim() &&
+                !store.settings.groqApiKey?.trim() && (
+                  <View
                     style={[
-                      styles.providerHintText,
-                      { color: theme.inkSecondary },
-                    ]}
-                  >
-                    Add a free OpenRouter key (openrouter.ai/keys) in Settings to
-                    run GLM 5.3, Nemotron 3.5, Intellect-4, and Kimi directly.
-                    Without it, agents automatically run on your connected Gemini
-                    key.
-                  </Text>
-                  <Pressable
-                    onPress={() => {
-                      onNavigateModule('settings');
-                      if (!layout.isDualPane) onClose();
-                    }}
-                    style={[
-                      styles.linkChip,
+                      styles.providerHintBox,
                       {
-                        backgroundColor: theme.accentSoft,
-                        alignSelf: 'flex-start',
-                        marginTop: 6,
+                        backgroundColor: theme.surface,
+                        borderColor: theme.border,
                       },
                     ]}
                   >
-                    <Text
-                      style={[styles.linkChipText, { color: theme.accentText }]}
-                    >
-                      Open Settings → API Keys
+                    <Text style={[styles.providerHintTitle, { color: theme.ink }]}>
+                      Stack Free Tiers (OmniRoute + Groq + OpenRouter)
                     </Text>
-                  </Pressable>
-                </View>
-              )}
+                    <Text
+                      style={[
+                        styles.providerHintText,
+                        { color: theme.inkSecondary },
+                      ]}
+                    >
+                      Connect your OmniRoute gateway (auto/cheap + live model
+                      sync) or add free Groq &amp; OpenRouter keys in Settings to
+                      unlock Gemma 4 31B, Nemotron 3 Ultra 550B, GPT-OSS 120B,
+                      Qwen 3.8, and Kimi. Until then, agents auto-route via your
+                      connected Gemini key.
+                    </Text>
+                    <Pressable
+                      onPress={() => {
+                        onNavigateModule('settings');
+                        if (!layout.isDualPane) onClose();
+                      }}
+                      style={[
+                        styles.linkChip,
+                        {
+                          backgroundColor: theme.accentSoft,
+                          alignSelf: 'flex-start',
+                          marginTop: 6,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[styles.linkChipText, { color: theme.accentText }]}
+                      >
+                        Open Settings → AI Providers
+                      </Text>
+                    </Pressable>
+                  </View>
+                )}
             </ScrollView>
           ))}
 

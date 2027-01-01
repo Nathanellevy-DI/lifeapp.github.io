@@ -28,6 +28,8 @@ import {
 } from '../../types/models';
 import {
   testGeminiConnection,
+  testGroqConnection,
+  testOmniRouteConnection,
   testOpenRouterConnection,
 } from '../../utils/assistantEngine';
 
@@ -43,8 +45,18 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
   const { theme, preference, setPreference } = useTheme();
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [testingOmniRoute, setTestingOmniRoute] = useState(false);
+  const [omniRouteTestResult, setOmniRouteTestResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
   const [testingKey, setTestingKey] = useState(false);
   const [keyTestResult, setKeyTestResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const [testingGroq, setTestingGroq] = useState(false);
+  const [groqTestResult, setGroqTestResult] = useState<{
     ok: boolean;
     message: string;
   } | null>(null);
@@ -520,15 +532,128 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
 
             <View style={[styles.divider, { backgroundColor: theme.border }]} />
 
+            {/* OmniRoute Gateway */}
+            <View style={styles.cardRowVertical}>
+              <View>
+                <Text style={[styles.rowTitle, { color: theme.ink }]}>
+                  OmniRoute Gateway (Auto-Router &amp; Live Model Sync)
+                </Text>
+                <Text style={[styles.rowDesc, { color: theme.inkSecondary }]}>
+                  Connect your self-hosted cheaper-inference/OmniRoute instance
+                  (e.g. via HTTPS tunnel or localhost:20128/v1) to unlock auto,
+                  auto/cheap, auto/smart, and sync all live models into your
+                  Agent Crew.
+                </Text>
+              </View>
+              <TextInput
+                nativeID="settings-omniroute-url-input"
+                value={store.settings.omniRouteBaseUrl ?? ''}
+                onChangeText={(val) => {
+                  store.updateSettings({ omniRouteBaseUrl: val.trim() });
+                  setOmniRouteTestResult(null);
+                }}
+                placeholder="https://omniroute.yourdomain.com/v1"
+                placeholderTextColor={theme.inkMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={[
+                  styles.apiKeyInput,
+                  {
+                    color: theme.ink,
+                    backgroundColor: theme.surfaceSubtle,
+                    borderColor: theme.border,
+                  },
+                ]}
+              />
+              <View style={styles.apiKeyRow}>
+                <TextInput
+                  nativeID="settings-omniroute-key-input"
+                  value={store.settings.omniRouteApiKey ?? ''}
+                  onChangeText={(val) => {
+                    store.updateSettings({ omniRouteApiKey: val.trim() });
+                    setOmniRouteTestResult(null);
+                  }}
+                  placeholder="OmniRoute API key (Dashboard → API Keys)"
+                  placeholderTextColor={theme.inkMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={[
+                    styles.apiKeyInput,
+                    {
+                      flex: 1,
+                      color: theme.ink,
+                      backgroundColor: theme.surfaceSubtle,
+                      borderColor: theme.border,
+                    },
+                  ]}
+                />
+                <Pressable
+                  nativeID="settings-test-omniroute-btn"
+                  accessibilityRole="button"
+                  disabled={testingOmniRoute}
+                  onPress={async () => {
+                    setTestingOmniRoute(true);
+                    setOmniRouteTestResult(null);
+                    const res = await testOmniRouteConnection(
+                      store.settings.omniRouteBaseUrl ?? '',
+                      store.settings.omniRouteApiKey ?? '',
+                    );
+                    if (res.ok && res.models.length > 0) {
+                      store.updateSettings({
+                        omniRouteSyncedModels: res.models,
+                      });
+                    }
+                    setOmniRouteTestResult({
+                      ok: res.ok,
+                      message: res.message,
+                    });
+                    setTestingOmniRoute(false);
+                  }}
+                  style={({ pressed }) => [
+                    styles.testKeyBtn,
+                    {
+                      backgroundColor: theme.accent,
+                      opacity: pressed || testingOmniRoute ? 0.7 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.testKeyBtnText, { color: theme.accentInk }]}>
+                    {testingOmniRoute ? 'Syncing...' : 'Test & Sync'}
+                  </Text>
+                </Pressable>
+              </View>
+              {(omniRouteTestResult ||
+                (store.settings.omniRouteSyncedModels?.length ?? 0) > 0) && (
+                <Text
+                  style={[
+                    styles.keyTestFeedback,
+                    {
+                      color: omniRouteTestResult
+                        ? omniRouteTestResult.ok
+                          ? theme.accentText
+                          : theme.danger
+                        : theme.accentText,
+                    },
+                  ]}
+                >
+                  {omniRouteTestResult
+                    ? omniRouteTestResult.message
+                    : `${store.settings.omniRouteSyncedModels.length} live OmniRoute models cached in Agent Trainer`}
+                </Text>
+              )}
+            </View>
+
+            <View style={[styles.divider, { backgroundColor: theme.border }]} />
+
+            {/* Google Gemini */}
             <View style={styles.cardRowVertical}>
               <View>
                 <Text style={[styles.rowTitle, { color: theme.ink }]}>
                   Google Gemini API Key (Free Tier)
                 </Text>
                 <Text style={[styles.rowDesc, { color: theme.inkSecondary }]}>
-                  Powers Gemini 3.8 Flash, 3.5 Flash-Lite, and Helium agents
-                  (stored only on this device). Built-in quick commands also work
-                  offline without a key.
+                  Powers Gemini 3.8 Flash, 3.6 Flash, 3.5 Flash-Lite, and Helium
+                  agents directly from your device.
                 </Text>
               </View>
               <View style={styles.apiKeyRow}>
@@ -595,15 +720,92 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
 
             <View style={[styles.divider, { backgroundColor: theme.border }]} />
 
+            {/* Groq Free Tier */}
             <View style={styles.cardRowVertical}>
               <View>
                 <Text style={[styles.rowTitle, { color: theme.ink }]}>
-                  OpenRouter API Key (Kimi K2.5 / K3 &amp; Free Models)
+                  Groq API Key (Free Daily Tier · Ultra-Fast)
                 </Text>
                 <Text style={[styles.rowDesc, { color: theme.inkSecondary }]}>
-                  Get a free key at openrouter.ai/keys (no card needed for :free
-                  models) to unlock Auto-Free, GLM 5.3, Nemotron 3.5, Intellect-4,
-                  and Moonshot Kimi K2.5 / K3.
+                  Free recurring daily quota at console.groq.com/keys (no card)
+                  for GPT-OSS 120B, Qwen 3.8 27B, and GPT-OSS 20B directly in
+                  Safari.
+                </Text>
+              </View>
+              <View style={styles.apiKeyRow}>
+                <TextInput
+                  nativeID="settings-groq-key-input"
+                  value={store.settings.groqApiKey ?? ''}
+                  onChangeText={(val) => {
+                    store.updateSettings({ groqApiKey: val.trim() });
+                    setGroqTestResult(null);
+                  }}
+                  placeholder="gsk_... (optional)"
+                  placeholderTextColor={theme.inkMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={[
+                    styles.apiKeyInput,
+                    {
+                      flex: 1,
+                      color: theme.ink,
+                      backgroundColor: theme.surfaceSubtle,
+                      borderColor: theme.border,
+                    },
+                  ]}
+                />
+                <Pressable
+                  nativeID="settings-test-groq-btn"
+                  accessibilityRole="button"
+                  disabled={testingGroq}
+                  onPress={async () => {
+                    setTestingGroq(true);
+                    setGroqTestResult(null);
+                    const res = await testGroqConnection(
+                      store.settings.groqApiKey ?? '',
+                    );
+                    setGroqTestResult({ ok: res.ok, message: res.message });
+                    setTestingGroq(false);
+                  }}
+                  style={({ pressed }) => [
+                    styles.testKeyBtn,
+                    {
+                      backgroundColor: theme.accent,
+                      opacity: pressed || testingGroq ? 0.7 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.testKeyBtnText, { color: theme.accentInk }]}>
+                    {testingGroq ? 'Testing...' : 'Test Key'}
+                  </Text>
+                </Pressable>
+              </View>
+              {groqTestResult && (
+                <Text
+                  style={[
+                    styles.keyTestFeedback,
+                    {
+                      color: groqTestResult.ok ? theme.accentText : theme.danger,
+                    },
+                  ]}
+                >
+                  {groqTestResult.message}
+                </Text>
+              )}
+            </View>
+
+            <View style={[styles.divider, { backgroundColor: theme.border }]} />
+
+            {/* OpenRouter */}
+            <View style={styles.cardRowVertical}>
+              <View>
+                <Text style={[styles.rowTitle, { color: theme.ink }]}>
+                  OpenRouter API Key (Free Catalog &amp; Kimi K2.5 / K3)
+                </Text>
+                <Text style={[styles.rowDesc, { color: theme.inkSecondary }]}>
+                  Free key at openrouter.ai/keys (no card needed for :free) to
+                  run Gemma 4 31B, Nemotron 3 Ultra 550B, Nemotron 3.5, ERNIE
+                  5.5, Flint, and Kimi K2.5 / K3.
                 </Text>
               </View>
               <View style={styles.apiKeyRow}>
@@ -675,15 +877,67 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
 
             <View style={[styles.divider, { backgroundColor: theme.border }]} />
 
+            {/* Custom OpenAI-Compatible Endpoint */}
             <View style={styles.cardRowVertical}>
               <View>
                 <Text style={[styles.rowTitle, { color: theme.ink }]}>
                   Custom OpenAI-Compatible Endpoint (Optional)
                 </Text>
                 <Text style={[styles.rowDesc, { color: theme.inkSecondary }]}>
-                  Connect Groq, Cerebras, Together, Moonshot direct, or a local
-                  Ollama/LM Studio server for custom agents.
+                  Quick-fill any OmniRoute-audited provider (NVIDIA NIM for free
+                  Kimi K3.1 Pro, SambaNova, Kilo Gateway) or your own server.
                 </Text>
+              </View>
+              <View style={styles.segmentedRow}>
+                {(
+                  [
+                    {
+                      label: 'NVIDIA NIM',
+                      url: 'https://integrate.api.nvidia.com/v1',
+                    },
+                    {
+                      label: 'SambaNova',
+                      url: 'https://api.sambanova.ai/v1',
+                    },
+                    {
+                      label: 'Kilo Free',
+                      url: 'https://api.kilo.ai/api/gateway',
+                    },
+                  ] as const
+                ).map((preset) => {
+                  const active =
+                    (store.settings.customApiBaseUrl ?? '') === preset.url;
+                  return (
+                    <Pressable
+                      key={preset.label}
+                      onPress={() =>
+                        store.updateSettings({ customApiBaseUrl: preset.url })
+                      }
+                      style={[
+                        styles.segmentBtn,
+                        {
+                          backgroundColor: active
+                            ? theme.accentSoft
+                            : theme.surfaceSubtle,
+                          borderColor: active ? theme.accent : theme.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.segmentText,
+                          {
+                            color: active
+                              ? theme.accentText
+                              : theme.inkSecondary,
+                          },
+                        ]}
+                      >
+                        {preset.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
               </View>
               <TextInput
                 nativeID="settings-custom-url-input"
@@ -691,7 +945,7 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
                 onChangeText={(val) =>
                   store.updateSettings({ customApiBaseUrl: val.trim() })
                 }
-                placeholder="https://api.groq.com/openai/v1"
+                placeholder="https://integrate.api.nvidia.com/v1"
                 placeholderTextColor={theme.inkMuted}
                 autoCapitalize="none"
                 autoCorrect={false}
