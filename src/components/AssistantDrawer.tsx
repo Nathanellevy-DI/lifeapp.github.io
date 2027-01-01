@@ -84,7 +84,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
     setBusy(true);
 
     try {
-      const result = await runAssistantCommand(trimmed, store);
+      const result = await runAssistantCommand(trimmed, store, messages);
       const replyMsg: AssistantMessage = {
         id: `a_${Date.now() + 1}`,
         role: 'assistant',

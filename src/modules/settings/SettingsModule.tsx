@@ -26,6 +26,7 @@ import {
   type CurrencyCode,
   type ThemePreference,
 } from '../../types/models';
+import { testGeminiConnection } from '../../utils/assistantEngine';
 
 interface SettingsModuleProps {
   store: AppStore;
@@ -39,6 +40,11 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
   const { theme, preference, setPreference } = useTheme();
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [testingKey, setTestingKey] = useState(false);
+  const [keyTestResult, setKeyTestResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const flashStatus = (msg: string) => {
@@ -517,24 +523,65 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
                   financial coaching via Gemini 3.8 Flash.
                 </Text>
               </View>
-              <TextInput
-                value={store.settings.geminiApiKey ?? ''}
-                onChangeText={(val) =>
-                  store.updateSettings({ geminiApiKey: val.trim() })
-                }
-                placeholder="AIza... (optional)"
-                placeholderTextColor={theme.inkMuted}
-                autoCapitalize="none"
-                autoCorrect={false}
-                style={[
-                  styles.apiKeyInput,
-                  {
-                    color: theme.ink,
-                    backgroundColor: theme.surfaceSubtle,
-                    borderColor: theme.border,
-                  },
-                ]}
-              />
+              <View style={styles.apiKeyRow}>
+                <TextInput
+                  value={store.settings.geminiApiKey ?? ''}
+                  onChangeText={(val) => {
+                    store.updateSettings({ geminiApiKey: val.trim() });
+                    setKeyTestResult(null);
+                  }}
+                  placeholder="AIza... (optional)"
+                  placeholderTextColor={theme.inkMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={[
+                    styles.apiKeyInput,
+                    {
+                      flex: 1,
+                      color: theme.ink,
+                      backgroundColor: theme.surfaceSubtle,
+                      borderColor: theme.border,
+                    },
+                  ]}
+                />
+                <Pressable
+                  nativeID="settings-test-gemini-btn"
+                  accessibilityRole="button"
+                  disabled={testingKey}
+                  onPress={async () => {
+                    setTestingKey(true);
+                    setKeyTestResult(null);
+                    const res = await testGeminiConnection(
+                      store.settings.geminiApiKey ?? '',
+                    );
+                    setKeyTestResult({ ok: res.ok, message: res.message });
+                    setTestingKey(false);
+                  }}
+                  style={({ pressed }) => [
+                    styles.testKeyBtn,
+                    {
+                      backgroundColor: theme.accent,
+                      opacity: pressed || testingKey ? 0.7 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.testKeyBtnText, { color: theme.accentInk }]}>
+                    {testingKey ? 'Testing...' : 'Test Key'}
+                  </Text>
+                </Pressable>
+              </View>
+              {keyTestResult && (
+                <Text
+                  style={[
+                    styles.keyTestFeedback,
+                    {
+                      color: keyTestResult.ok ? theme.accentText : theme.danger,
+                    },
+                  ]}
+                >
+                  {keyTestResult.message}
+                </Text>
+              )}
             </View>
           </View>
         </View>
@@ -843,6 +890,11 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '600',
   },
+  apiKeyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
   apiKeyInput: {
     height: 40,
     borderRadius: RADII.sm,
@@ -851,5 +903,25 @@ const styles = StyleSheet.create({
     fontFamily: FONT_MONO,
     fontSize: 16,
     outlineStyle: 'none',
+    minWidth: 0,
+  },
+  testKeyBtn: {
+    height: 40,
+    paddingHorizontal: 13,
+    borderRadius: RADII.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+    cursor: 'pointer',
+    flexShrink: 0,
+  },
+  testKeyBtnText: {
+    fontFamily: FONT_SANS,
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  keyTestFeedback: {
+    fontFamily: FONT_MONO,
+    fontSize: 11.5,
+    lineHeight: 17,
   },
 });

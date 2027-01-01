@@ -27,6 +27,13 @@ export interface AssistantMessage {
   links?: AssistantActionLink[];
 }
 
+const GEMINI_MODEL_CANDIDATES = [
+  'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-helium',
+  'gemini-2.5-flash',
+] as const;
+
 function todayIso(): string {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
@@ -121,11 +128,188 @@ function findMatchingContacts(contacts: ArmyContact[], query: string): ArmyConta
   );
 }
 
+interface GeminiPart {
+  text?: string;
+  thought?: boolean;
+}
+
+interface GeminiResponse {
+  candidates?: Array<{
+    content?: {
+      parts?: GeminiPart[];
+    };
+  }>;
+  error?: {
+    code?: number;
+    message?: string;
+    status?: string;
+  };
+}
+
+function extractGeminiText(data: GeminiResponse): string {
+  const parts = data.candidates?.[0]?.content?.parts ?? [];
+  // Filter out internal reasoning/thought blocks from Gemini 3+ models
+  const visible = parts
+    .filter((p) => !p.thought && typeof p.text === 'string')
+    .map((p) => p.text!.trim())
+    .filter(Boolean);
+  if (visible.length > 0) return visible.join('\n').trim();
+  // Fallback if all parts lacked explicit thought flags
+  return parts
+    .map((p) => (typeof p.text === 'string' ? p.text.trim() : ''))
+    .filter(Boolean)
+    .join('\n')
+    .trim();
+}
+
+export async function testGeminiConnection(
+  apiKey: string,
+): Promise<{ ok: boolean; model?: string; message: string }> {
+  const trimmed = apiKey.trim();
+  if (!trimmed) {
+    return { ok: false, message: 'Enter a Gemini API key first.' };
+  }
+
+  let lastError = 'Connection failed.';
+  for (const model of GEMINI_MODEL_CANDIDATES) {
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
+          trimmed,
+        )}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: 'Reply with OK.' }] }],
+          }),
+        },
+      );
+      const data = (await res.json().catch(() => ({}))) as GeminiResponse;
+      if (res.ok) {
+        const reply = extractGeminiText(data);
+        if (reply) {
+          return { ok: true, model, message: `Connected (${model})` };
+        }
+      }
+      lastError = data.error?.message
+        ? `${model}: HTTP ${res.status} — ${data.error.message}`
+        : `${model}: HTTP ${res.status}`;
+      // Stop early on invalid API key (400/401/403 API_KEY_INVALID)
+      if (
+        res.status === 400 &&
+        /api key|invalid/i.test(data.error?.message ?? '')
+      ) {
+        break;
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : 'Network error';
+    }
+  }
+  return { ok: false, message: lastError };
+}
+
+interface StructuredAction {
+  type: 'add_expense' | 'add_income' | 'add_shopping' | 'add_todo';
+  amount?: number;
+  title?: string;
+  name?: string;
+  quantity?: string;
+  category?: string;
+  priority?: 'low' | 'normal' | 'high';
+  dueDate?: string;
+}
+
+function applyStructuredActions(
+  rawText: string,
+  store: AppStore,
+): { cleanText: string; links: AssistantActionLink[] } {
+  const links: AssistantActionLink[] = [];
+  const seenModules = new Set<string>();
+
+  const cleanText = rawText
+    .replace(/<<<ACTION\s*(\{[\s\S]*?\})\s*>>>/g, (_match, jsonStr: string) => {
+      try {
+        const action = JSON.parse(jsonStr) as StructuredAction;
+        if (
+          action.type === 'add_expense' &&
+          typeof action.amount === 'number' &&
+          action.amount > 0
+        ) {
+          const title = (action.title || 'Expense').trim();
+          store.addTransaction({
+            type: 'expense',
+            amount: action.amount,
+            title,
+            category: action.category || inferExpenseCategory(title),
+            date: todayIso(),
+          });
+          if (!seenModules.has('finance')) {
+            seenModules.add('finance');
+            links.push({ label: 'Open Money', action: 'navigate', target: 'finance' });
+          }
+        } else if (
+          action.type === 'add_income' &&
+          typeof action.amount === 'number' &&
+          action.amount > 0
+        ) {
+          const title = (action.title || 'Income').trim();
+          store.addTransaction({
+            type: 'income',
+            amount: action.amount,
+            title,
+            category: action.category || inferIncomeCategory(title),
+            date: todayIso(),
+          });
+          if (!seenModules.has('finance')) {
+            seenModules.add('finance');
+            links.push({ label: 'Open Money', action: 'navigate', target: 'finance' });
+          }
+        } else if (action.type === 'add_shopping' && (action.name || action.title)) {
+          const name = (action.name || action.title || '').trim();
+          const cat = inferShoppingCategory(name);
+          const defaultListId = store.shoppingLists[0]?.id ?? 'list_groceries';
+          store.addShoppingItem({
+            listId: defaultListId,
+            name,
+            quantity: action.quantity || '1',
+            unit: 'pcs',
+            category: cat,
+          });
+          if (!seenModules.has('shopping')) {
+            seenModules.add('shopping');
+            links.push({ label: 'Open Shopping', action: 'navigate', target: 'shopping' });
+          }
+        } else if (action.type === 'add_todo' && action.title) {
+          const title = action.title.trim();
+          store.addTodo({
+            title,
+            category: (action.category as TodoCategory) || inferTodoCategory(title),
+            priority: action.priority || 'normal',
+            dueDate: action.dueDate || '',
+          });
+          if (!seenModules.has('todos')) {
+            seenModules.add('todos');
+            links.push({ label: 'Open To-Do', action: 'navigate', target: 'todos' });
+          }
+        }
+      } catch {
+        // Ignore malformed action blocks
+      }
+      return '';
+    })
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  return { cleanText, links };
+}
+
 async function askOptionalGemini(
   apiKey: string,
   userPrompt: string,
   store: AppStore,
-): Promise<string | null> {
+  history: AssistantMessage[],
+): Promise<{ ok: boolean; text: string; links?: AssistantActionLink[] }> {
   const currency = store.settings.currency ?? 'ILS';
   const monthKey = getMonthKey(todayIso());
   const report = computeMonthlyReport(
@@ -135,56 +319,109 @@ async function askOptionalGemini(
     store.settings.savingsTargetPercent ?? 20,
   );
 
-  const contextSummary = [
-    `Current month: ${monthKey}`,
-    `Currency: ${currency}`,
-    `Income: ${formatMoney(report.totalIncome, currency)}`,
-    `Expenses: ${formatMoney(report.totalExpenses, currency)}`,
-    `Net: ${formatMoney(report.netBalance, currency)}`,
-    `Top categories: ${report.breakdown
-      .slice(0, 5)
-      .map((b) => `${b.category} ${formatMoney(b.amount, currency)} (${b.sharePercent}%)`)
-      .join(', ')}`,
-    `Active todos: ${store.todos.filter((t) => !t.completed).length}`,
-    `Pending shopping items: ${store.shoppingItems.filter((i) => !i.checked).length}`,
+  const systemContext = [
+    `You are LifeApp Assistant inside a personal iPhone Duo app (Shopping, To-Do, Money/Expenses, Army CRM).`,
+    `Be concise, practical, and friendly (2–5 short lines unless asked for detail).`,
+    `Live user context (today is ${todayIso()}, currency ${currency}):`,
+    `- Month ${monthKey}: Income ${formatMoney(report.totalIncome, currency)}, Expenses ${formatMoney(
+      report.totalExpenses,
+      currency,
+    )}, Net ${formatMoney(report.netBalance, currency)}${
+      report.savingsRatePercent !== null ? ` (${report.savingsRatePercent}% saved)` : ''
+    }`,
+    `- Top spending: ${
+      report.breakdown
+        .slice(0, 5)
+        .map((b) => `${b.category} ${formatMoney(b.amount, currency)} (${b.sharePercent}%)`)
+        .join(', ') || 'None yet'
+    }`,
+    `- Active tasks (${store.todos.filter((t) => !t.completed).length}): ${
+      store.todos
+        .filter((t) => !t.completed)
+        .slice(0, 5)
+        .map((t) => t.title)
+        .join('; ') || 'None'
+    }`,
+    `- Pending shopping items (${store.shoppingItems.filter((i) => !i.checked).length}): ${
+      store.shoppingItems
+        .filter((i) => !i.checked)
+        .slice(0, 6)
+        .map((i) => i.name)
+        .join(', ') || 'None'
+    }`,
+    `If the user asks to log an expense, income, shopping item, or to-do task, append one or more exact action tags at the very end of your reply:`,
+    `<<<ACTION {"type":"add_expense","amount":50,"title":"Coffee","category":"Food & Dining"}>>>`,
+    `<<<ACTION {"type":"add_income","amount":1000,"title":"Bonus","category":"Salary"}>>>`,
+    `<<<ACTION {"type":"add_shopping","name":"Milk","quantity":"2"}>>>`,
+    `<<<ACTION {"type":"add_todo","title":"Call dentist","priority":"high","dueDate":"${tomorrowIso()}"}>>>`,
   ].join('\n');
 
-  try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${encodeURIComponent(
-        apiKey,
-      )}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: `You are LifeApp Assistant inside a personal finance, shopping, and productivity app. Give a concise, practical, specific reply (max 5 short lines) using these live stats:\n${contextSummary}\n\nUser message: ${userPrompt}`,
-                },
-              ],
-            },
-          ],
-        }),
-      },
-    );
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-    return text || null;
-  } catch {
-    return null;
+  const recentTurns = history
+    .filter((m) => m.id !== 'welcome')
+    .slice(-8)
+    .map((m) => ({
+      role: m.role === 'user' ? 'user' : 'model',
+      parts: [{ text: m.text }],
+    }));
+
+  let lastError = 'Could not reach Gemini API.';
+
+  for (const model of GEMINI_MODEL_CANDIDATES) {
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
+          apiKey,
+        )}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            system_instruction: { parts: [{ text: systemContext }] },
+            contents: [
+              ...recentTurns,
+              { role: 'user', parts: [{ text: userPrompt }] },
+            ],
+          }),
+        },
+      );
+
+      const data = (await res.json().catch(() => ({}))) as GeminiResponse;
+
+      if (res.ok) {
+        const rawText = extractGeminiText(data);
+        if (rawText) {
+          const { cleanText, links } = applyStructuredActions(rawText, store);
+          return {
+            ok: true,
+            text: cleanText || 'Done!',
+            links: links.length > 0 ? links : undefined,
+          };
+        }
+      }
+
+      lastError = data.error?.message
+        ? `Gemini (${model}) returned HTTP ${res.status}: ${data.error.message}`
+        : `Gemini (${model}) returned HTTP ${res.status}.`;
+
+      // Don't burn retries if the API key itself is invalid or blocked
+      if (
+        res.status === 400 &&
+        /api key|invalid/i.test(data.error?.message ?? '')
+      ) {
+        break;
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : 'Network request failed.';
+    }
   }
+
+  return { ok: false, text: lastError };
 }
 
 export async function runAssistantCommand(
   rawInput: string,
   store: AppStore,
+  history: AssistantMessage[] = [],
 ): Promise<{
   text: string;
   links?: AssistantActionLink[];
@@ -194,6 +431,7 @@ export async function runAssistantCommand(
   const lower = input.toLowerCase();
   const currency = store.settings.currency ?? 'ILS';
   const monthKey = getMonthKey(todayIso());
+  const hasGeminiKey = Boolean(store.settings.geminiApiKey?.trim());
 
   // 1. Help / capabilities
   if (/^(help|\?|what can you do|commands)$/.test(lower)) {
@@ -210,9 +448,9 @@ export async function runAssistantCommand(
     };
   }
 
-  // 2. Code / feature request redirect (honest explanation + 1-tap handoff)
+  // 2. Code / feature request redirect
   if (
-    /(change the app|modify code|edit code|add a feature|add feature|new section|build a|redesign|push to github|contact antigravity|code change)/.test(
+    /(change the app|modify code|edit code|add a feature|add feature|new section|redesign|push to github|contact antigravity|code change)/.test(
       lower,
     )
   ) {
@@ -230,7 +468,7 @@ export async function runAssistantCommand(
     };
   }
 
-  // 3. Log Expense (e.g. "spent 48 on coffee", "paid 220 groceries", "expense 90 uber", "-55 lunch")
+  // 3. Log Expense
   const expenseMatch = input.match(
     /^(?:spent|paid|expense|cost|bought|-)\s*[₪$€]?\s*(\d+(?:[.,]\d+)?)\s*(?:[₪$€]|nis|ils|usd)?\s*(?:on|for|at)?\s*(.*)$/i,
   );
@@ -276,7 +514,7 @@ export async function runAssistantCommand(
     }
   }
 
-  // 4. Log Income (e.g. "income 9500 salary", "earned 1200 reserve", "got 300 refund", "+500 bonus")
+  // 4. Log Income
   const incomeMatch = input.match(
     /^(?:income|earned|received|got|made|\+)\s*[₪$€]?\s*(\d+(?:[.,]\d+)?)\s*(?:[₪$€]|nis|ils|usd)?\s*(?:from|for)?\s*(.*)$/i,
   );
@@ -300,7 +538,7 @@ export async function runAssistantCommand(
     }
   }
 
-  // 5. Add Shopping items (e.g. "buy milk x2, eggs", "add olive oil to shopping")
+  // 5. Add Shopping items
   const shopMatch =
     input.match(/^(?:buy|shopping|grocery|groceries)\s+(.+)$/i) ||
     input.match(/^add\s+(.+?)\s+to\s+(?:my\s+)?(?:shopping|groceries|list)$/i);
@@ -343,7 +581,7 @@ export async function runAssistantCommand(
     }
   }
 
-  // 6. Add To-Do task (e.g. "todo call dentist tomorrow high", "remind me to pack bag")
+  // 6. Add To-Do task
   const todoMatch = input.match(
     /^(?:todo|to-do|task|remind me to|remind me)\s+(.+)$/i,
   );
@@ -383,7 +621,7 @@ export async function runAssistantCommand(
     }
   }
 
-  // 7. Log interaction to an Army Contact (e.g. "log Daniel confirmed pickup")
+  // 7. Log interaction to an Army Contact
   const logMatch = input.match(/^log\s+(\S+)\s+(.+)$/i);
   if (logMatch) {
     const matches = findMatchingContacts(store.contacts, logMatch[1]);
@@ -428,8 +666,9 @@ export async function runAssistantCommand(
     };
   }
 
-  // 9. Spending summary & saving tips queries
+  // 9. Offline quick spending summary & tips (when no Gemini key or short preset query)
   if (
+    !hasGeminiKey &&
     /(save|saving|tips|spend less|spending|spent|money|budget|balance|income|summary|breakdown|expense)/.test(
       lower,
     )
@@ -472,21 +711,26 @@ export async function runAssistantCommand(
     };
   }
 
-  // 10. Optional Gemini API fallback if user configured a personal API key in Settings
-  if (store.settings.geminiApiKey?.trim()) {
-    const aiReply = await askOptionalGemini(
+  // 10. Gemini API conversation & smart action execution when API key is configured
+  if (hasGeminiKey) {
+    const ai = await askOptionalGemini(
       store.settings.geminiApiKey.trim(),
       input,
       store,
+      history,
     );
-    if (aiReply) {
-      return { text: aiReply };
+    if (ai.ok) {
+      return { text: ai.text, links: ai.links };
     }
+    return {
+      text: `Gemini API error:\n${ai.text}\n\nCheck your key in Settings (or tap "Test Key"). Offline shortcuts like "spent 45 on coffee" still work anytime.`,
+      links: [{ label: 'Open Settings', action: 'navigate', target: 'settings' }],
+    };
   }
 
-  // Fallback helpful guidance
+  // Fallback when no Gemini key is set
   return {
     text:
-      'I didn’t recognize that as a quick action. Try:\n• "spent 45 on coffee"\n• "income 9000 salary"\n• "buy milk x2, bread"\n• "todo pack gear tomorrow high"\n• "tips to save money"\n• "find Omer"\n\nOr add a personal Gemini API key in Settings for open-ended chat.',
+      'I didn’t recognize that as a quick action. Try:\n• "spent 45 on coffee"\n• "income 9000 salary"\n• "buy milk x2, bread"\n• "todo pack gear tomorrow high"\n• "tips to save money"\n• "find Omer"\n\nOr add a Gemini API key in Settings for full chat.',
   };
 }
