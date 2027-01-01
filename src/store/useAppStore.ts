@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type {
+  AgentProfile,
   AppDataSnapshot,
   AppSettings,
   ArmyContact,
@@ -23,6 +24,7 @@ interface PersistedState {
   todos: TodoItem[];
   transactions: Transaction[];
   contacts: ArmyContact[];
+  agents: AgentProfile[];
   settings: AppSettings;
 }
 
@@ -427,6 +429,71 @@ function createInitialState(): PersistedState {
         createdAt: now,
       },
     ],
+    agents: [
+      {
+        id: 'agent_finance',
+        name: 'Finance Coach',
+        role: 'Budget & Savings Analyst',
+        provider: 'gemini',
+        modelId: 'gemini-3.8-flash',
+        systemPrompt:
+          'You are a sharp personal finance coach. Analyze income vs. expenses, spot recurring leaks, give concrete weekly caps in the user’s currency, and log transactions when requested.',
+        trainingRules: [
+          'Always quote exact numbers from the current month before suggesting cuts.',
+          'Prioritize keeping Food & Dining under 20% of monthly spending.',
+        ],
+        scopes: ['finance'],
+        enabled: true,
+        createdAt: now,
+      },
+      {
+        id: 'agent_ops',
+        name: 'Ops Planner',
+        role: 'Tasks, Base Prep & Schedule',
+        provider: 'openrouter',
+        modelId: 'nvidia/nemotron-3.5-lightning:free',
+        systemPrompt:
+          'You are a crisp tactical day-to-day planner. Turn messy goals into prioritized To-Do items with realistic due dates and check upcoming Army CRM follow-ups.',
+        trainingRules: [
+          'Break complex goals into 2–4 concrete, short action items.',
+          'Flag anything due today or tied to reserve duty as High priority.',
+        ],
+        scopes: ['todos', 'crm'],
+        enabled: true,
+        createdAt: now,
+      },
+      {
+        id: 'agent_shop',
+        name: 'Meal & Shop',
+        role: 'Groceries & Cost-Smart Meals',
+        provider: 'openrouter',
+        modelId: 'z-ai/glm-5.3:free',
+        systemPrompt:
+          'You plan affordable, high-protein meals and gear restocks, and directly add needed items with quantities to the Shopping List.',
+        trainingRules: [
+          'Favor budget-friendly supermarket staples over takeout.',
+          'Always include realistic quantities when adding shopping items.',
+        ],
+        scopes: ['shopping', 'finance'],
+        enabled: true,
+        createdAt: now,
+      },
+      {
+        id: 'agent_kimi',
+        name: 'Kimi Strategist',
+        role: 'Deep Research & Problem Solver',
+        provider: 'openrouter',
+        modelId: 'moonshotai/kimi-k2.5',
+        systemPrompt:
+          'You are a calm, thorough strategist for big decisions, comparisons, planning, and structured checklists across all areas of life.',
+        trainingRules: [
+          'Give direct, structured recommendations with pros, cons, and next steps.',
+        ],
+        scopes: ['finance', 'shopping', 'todos', 'crm'],
+        enabled: true,
+        createdAt: now,
+      },
+    ],
     settings: {
       theme: 'system',
       defaultModule: 'shopping',
@@ -436,6 +503,9 @@ function createInitialState(): PersistedState {
       currency: 'ILS',
       savingsTargetPercent: 20,
       geminiApiKey: '',
+      openRouterApiKey: '',
+      customApiBaseUrl: '',
+      customApiKey: '',
     },
   };
 }
@@ -460,6 +530,10 @@ function loadState(): PersistedState {
         ? parsed.transactions
         : fallback.transactions,
       contacts: Array.isArray(parsed.contacts) ? parsed.contacts : fallback.contacts,
+      agents:
+        Array.isArray(parsed.agents) && parsed.agents.length > 0
+          ? parsed.agents
+          : fallback.agents,
       settings: { ...fallback.settings, ...(parsed.settings ?? {}) },
     };
   } catch {
@@ -855,6 +929,68 @@ export function useAppStore() {
     }));
   }, []);
 
+  // --- Agent Crew Actions ---
+  const addAgent = useCallback(
+    (payload: Omit<AgentProfile, 'id' | 'createdAt'>): string => {
+      const id = makeId('agent');
+      const entry: AgentProfile = {
+        ...payload,
+        id,
+        createdAt: new Date().toISOString(),
+      };
+      setState((prev) => ({
+        ...prev,
+        agents: [...prev.agents, entry],
+      }));
+      return id;
+    },
+    [],
+  );
+
+  const updateAgent = useCallback(
+    (id: string, patch: Partial<Omit<AgentProfile, 'id' | 'createdAt'>>) => {
+      setState((prev) => ({
+        ...prev,
+        agents: prev.agents.map((a) => (a.id === id ? { ...a, ...patch } : a)),
+      }));
+    },
+    [],
+  );
+
+  const deleteAgent = useCallback((id: string) => {
+    setState((prev) => ({
+      ...prev,
+      agents: prev.agents.filter((a) => a.id !== id),
+    }));
+  }, []);
+
+  const addAgentTrainingRule = useCallback((agentId: string, rule: string) => {
+    const trimmed = rule.trim();
+    if (!trimmed) return;
+    setState((prev) => ({
+      ...prev,
+      agents: prev.agents.map((a) =>
+        a.id === agentId
+          ? { ...a, trainingRules: [...a.trainingRules, trimmed] }
+          : a,
+      ),
+    }));
+  }, []);
+
+  const removeAgentTrainingRule = useCallback((agentId: string, index: number) => {
+    setState((prev) => ({
+      ...prev,
+      agents: prev.agents.map((a) =>
+        a.id === agentId
+          ? {
+              ...a,
+              trainingRules: a.trainingRules.filter((_, idx) => idx !== index),
+            }
+          : a,
+      ),
+    }));
+  }, []);
+
   // --- Settings & Data Portability ---
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
     setState((prev) => ({
@@ -872,6 +1008,7 @@ export function useAppStore() {
       todos: state.todos,
       transactions: state.transactions,
       contacts: state.contacts,
+      agents: state.agents,
       settings: state.settings,
     };
   }, [state]);
@@ -892,6 +1029,10 @@ export function useAppStore() {
           ? parsed.transactions
           : prev.transactions,
         contacts: parsed.contacts!,
+        agents:
+          Array.isArray(parsed.agents) && parsed.agents.length > 0
+            ? parsed.agents
+            : prev.agents,
         settings: { ...prev.settings, ...(parsed.settings ?? {}) },
       }));
       return { ok: true, message: 'Backup restored successfully.' };
@@ -918,6 +1059,7 @@ export function useAppStore() {
     todos: state.todos,
     transactions: state.transactions,
     contacts: state.contacts,
+    agents: state.agents,
     settings: state.settings,
     addShoppingList,
     deleteShoppingList,
@@ -941,6 +1083,11 @@ export function useAppStore() {
     togglePinContact,
     addContactInteraction,
     deleteContactInteraction,
+    addAgent,
+    updateAgent,
+    deleteAgent,
+    addAgentTrainingRule,
+    removeAgentTrainingRule,
     updateSettings,
     exportSnapshot,
     importSnapshot,

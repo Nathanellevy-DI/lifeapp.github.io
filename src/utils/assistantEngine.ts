@@ -5,6 +5,7 @@ import {
 } from '../modules/finance/spendingInsights';
 import type { AppStore } from '../store/useAppStore';
 import type {
+  AgentProfile,
   AppModuleId,
   ArmyContact,
   ExpenseCategory,
@@ -23,11 +24,22 @@ export interface AssistantMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  agentName?: string;
+  modelLabel?: string;
   createdAt: string;
   links?: AssistantActionLink[];
 }
 
-const GEMINI_MODEL_CANDIDATES = [
+export interface AgentRunResult {
+  ok: boolean;
+  text: string;
+  usedModel: string;
+  elapsedMs: number;
+  links?: AssistantActionLink[];
+  actionsApplied: number;
+}
+
+const GEMINI_FALLBACK_CHAIN = [
   'gemini-3.8-flash',
   'gemini-3.5-flash-lite',
   'gemini-helium',
@@ -146,20 +158,42 @@ interface GeminiResponse {
   };
 }
 
+interface OpenAIChatResponse {
+  choices?: Array<{
+    message?: {
+      content?: string | Array<{ type?: string; text?: string }>;
+    };
+  }>;
+  error?: {
+    message?: string;
+  };
+}
+
 function extractGeminiText(data: GeminiResponse): string {
   const parts = data.candidates?.[0]?.content?.parts ?? [];
-  // Filter out internal reasoning/thought blocks from Gemini 3+ models
   const visible = parts
     .filter((p) => !p.thought && typeof p.text === 'string')
     .map((p) => p.text!.trim())
     .filter(Boolean);
   if (visible.length > 0) return visible.join('\n').trim();
-  // Fallback if all parts lacked explicit thought flags
   return parts
     .map((p) => (typeof p.text === 'string' ? p.text.trim() : ''))
     .filter(Boolean)
     .join('\n')
     .trim();
+}
+
+function extractOpenAIText(data: OpenAIChatResponse): string {
+  const content = data.choices?.[0]?.message?.content;
+  if (typeof content === 'string') return content.trim();
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (typeof part.text === 'string' ? part.text.trim() : ''))
+      .filter(Boolean)
+      .join('\n')
+      .trim();
+  }
+  return '';
 }
 
 export async function testGeminiConnection(
@@ -171,7 +205,7 @@ export async function testGeminiConnection(
   }
 
   let lastError = 'Connection failed.';
-  for (const model of GEMINI_MODEL_CANDIDATES) {
+  for (const model of GEMINI_FALLBACK_CHAIN) {
     try {
       const res = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
@@ -195,7 +229,6 @@ export async function testGeminiConnection(
       lastError = data.error?.message
         ? `${model}: HTTP ${res.status} — ${data.error.message}`
         : `${model}: HTTP ${res.status}`;
-      // Stop early on invalid API key (400/401/403 API_KEY_INVALID)
       if (
         res.status === 400 &&
         /api key|invalid/i.test(data.error?.message ?? '')
@@ -207,6 +240,47 @@ export async function testGeminiConnection(
     }
   }
   return { ok: false, message: lastError };
+}
+
+export async function testOpenRouterConnection(
+  apiKey: string,
+): Promise<{ ok: boolean; message: string }> {
+  const trimmed = apiKey.trim();
+  if (!trimmed) {
+    return { ok: false, message: 'Enter an OpenRouter API key first.' };
+  }
+  try {
+    const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${trimmed}`,
+        'HTTP-Referer':
+          typeof window !== 'undefined' ? window.location.origin : 'https://lifeapp.github.io',
+        'X-Title': 'LifeApp',
+      },
+      body: JSON.stringify({
+        model: 'openrouter/free',
+        messages: [{ role: 'user', content: 'Reply with OK.' }],
+        max_tokens: 16,
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as OpenAIChatResponse;
+    if (res.ok && extractOpenAIText(data)) {
+      return { ok: true, message: 'Connected (OpenRouter · openrouter/free)' };
+    }
+    return {
+      ok: false,
+      message: data.error?.message
+        ? `HTTP ${res.status} — ${data.error.message}`
+        : `HTTP ${res.status}`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : 'Network error',
+    };
+  }
 }
 
 interface StructuredAction {
@@ -223,9 +297,14 @@ interface StructuredAction {
 function applyStructuredActions(
   rawText: string,
   store: AppStore,
-): { cleanText: string; links: AssistantActionLink[] } {
+  allowedScopes?: readonly string[],
+): { cleanText: string; links: AssistantActionLink[]; actionsApplied: number } {
   const links: AssistantActionLink[] = [];
   const seenModules = new Set<string>();
+  let actionsApplied = 0;
+
+  const canUse = (scope: string) =>
+    !allowedScopes || allowedScopes.length === 0 || allowedScopes.includes(scope);
 
   const cleanText = rawText
     .replace(/<<<ACTION\s*(\{[\s\S]*?\})\s*>>>/g, (_match, jsonStr: string) => {
@@ -233,6 +312,7 @@ function applyStructuredActions(
         const action = JSON.parse(jsonStr) as StructuredAction;
         if (
           action.type === 'add_expense' &&
+          canUse('finance') &&
           typeof action.amount === 'number' &&
           action.amount > 0
         ) {
@@ -244,12 +324,14 @@ function applyStructuredActions(
             category: action.category || inferExpenseCategory(title),
             date: todayIso(),
           });
+          actionsApplied += 1;
           if (!seenModules.has('finance')) {
             seenModules.add('finance');
             links.push({ label: 'Open Money', action: 'navigate', target: 'finance' });
           }
         } else if (
           action.type === 'add_income' &&
+          canUse('finance') &&
           typeof action.amount === 'number' &&
           action.amount > 0
         ) {
@@ -261,11 +343,16 @@ function applyStructuredActions(
             category: action.category || inferIncomeCategory(title),
             date: todayIso(),
           });
+          actionsApplied += 1;
           if (!seenModules.has('finance')) {
             seenModules.add('finance');
             links.push({ label: 'Open Money', action: 'navigate', target: 'finance' });
           }
-        } else if (action.type === 'add_shopping' && (action.name || action.title)) {
+        } else if (
+          action.type === 'add_shopping' &&
+          canUse('shopping') &&
+          (action.name || action.title)
+        ) {
           const name = (action.name || action.title || '').trim();
           const cat = inferShoppingCategory(name);
           const defaultListId = store.shoppingLists[0]?.id ?? 'list_groceries';
@@ -276,11 +363,16 @@ function applyStructuredActions(
             unit: 'pcs',
             category: cat,
           });
+          actionsApplied += 1;
           if (!seenModules.has('shopping')) {
             seenModules.add('shopping');
             links.push({ label: 'Open Shopping', action: 'navigate', target: 'shopping' });
           }
-        } else if (action.type === 'add_todo' && action.title) {
+        } else if (
+          action.type === 'add_todo' &&
+          canUse('todos') &&
+          action.title
+        ) {
           const title = action.title.trim();
           store.addTodo({
             title,
@@ -288,6 +380,7 @@ function applyStructuredActions(
             priority: action.priority || 'normal',
             dueDate: action.dueDate || '',
           });
+          actionsApplied += 1;
           if (!seenModules.has('todos')) {
             seenModules.add('todos');
             links.push({ label: 'Open To-Do', action: 'navigate', target: 'todos' });
@@ -301,15 +394,10 @@ function applyStructuredActions(
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 
-  return { cleanText, links };
+  return { cleanText, links, actionsApplied };
 }
 
-async function askOptionalGemini(
-  apiKey: string,
-  userPrompt: string,
-  store: AppStore,
-  history: AssistantMessage[],
-): Promise<{ ok: boolean; text: string; links?: AssistantActionLink[] }> {
+function buildSystemInstruction(store: AppStore, agent?: AgentProfile | null): string {
   const currency = store.settings.currency ?? 'ILS';
   const monthKey = getMonthKey(todayIso());
   const report = computeMonthlyReport(
@@ -319,42 +407,113 @@ async function askOptionalGemini(
     store.settings.savingsTargetPercent ?? 20,
   );
 
-  const systemContext = [
-    `You are LifeApp Assistant inside a personal iPhone Duo app (Shopping, To-Do, Money/Expenses, Army CRM).`,
-    `Be concise, practical, and friendly (2–5 short lines unless asked for detail).`,
-    `Live user context (today is ${todayIso()}, currency ${currency}):`,
-    `- Month ${monthKey}: Income ${formatMoney(report.totalIncome, currency)}, Expenses ${formatMoney(
-      report.totalExpenses,
-      currency,
-    )}, Net ${formatMoney(report.netBalance, currency)}${
-      report.savingsRatePercent !== null ? ` (${report.savingsRatePercent}% saved)` : ''
-    }`,
-    `- Top spending: ${
-      report.breakdown
-        .slice(0, 5)
-        .map((b) => `${b.category} ${formatMoney(b.amount, currency)} (${b.sharePercent}%)`)
-        .join(', ') || 'None yet'
-    }`,
-    `- Active tasks (${store.todos.filter((t) => !t.completed).length}): ${
-      store.todos
-        .filter((t) => !t.completed)
-        .slice(0, 5)
-        .map((t) => t.title)
-        .join('; ') || 'None'
-    }`,
-    `- Pending shopping items (${store.shoppingItems.filter((i) => !i.checked).length}): ${
-      store.shoppingItems
-        .filter((i) => !i.checked)
-        .slice(0, 6)
-        .map((i) => i.name)
-        .join(', ') || 'None'
-    }`,
-    `If the user asks to log an expense, income, shopping item, or to-do task, append one or more exact action tags at the very end of your reply:`,
-    `<<<ACTION {"type":"add_expense","amount":50,"title":"Coffee","category":"Food & Dining"}>>>`,
-    `<<<ACTION {"type":"add_income","amount":1000,"title":"Bonus","category":"Salary"}>>>`,
-    `<<<ACTION {"type":"add_shopping","name":"Milk","quantity":"2"}>>>`,
-    `<<<ACTION {"type":"add_todo","title":"Call dentist","priority":"high","dueDate":"${tomorrowIso()}"}>>>`,
-  ].join('\n');
+  const scopes = agent?.scopes ?? ['finance', 'shopping', 'todos', 'crm'];
+  const contextLines: string[] = [
+    agent
+      ? `You are "${agent.name}" (${agent.role}) inside LifeApp on iPhone Duo.`
+      : `You are LifeApp Assistant inside a personal iPhone Duo app.`,
+    agent?.systemPrompt ||
+      'Be concise, practical, and direct (2–6 crisp lines unless asked for detail).',
+  ];
+
+  if (agent && agent.trainingRules.length > 0) {
+    contextLines.push(
+      `Trained rules & preferences (follow strictly):\n${agent.trainingRules
+        .map((r, i) => `${i + 1}. ${r}`)
+        .join('\n')}`,
+    );
+  }
+
+  contextLines.push(`Live app snapshot (today is ${todayIso()}, currency ${currency}):`);
+
+  if (scopes.includes('finance')) {
+    contextLines.push(
+      `- Money (${monthKey}): Income ${formatMoney(report.totalIncome, currency)}, Expenses ${formatMoney(
+        report.totalExpenses,
+        currency,
+      )}, Net ${formatMoney(report.netBalance, currency)}${
+        report.savingsRatePercent !== null ? ` (${report.savingsRatePercent}% saved)` : ''
+      }. Top categories: ${
+        report.breakdown
+          .slice(0, 5)
+          .map((b) => `${b.category} ${formatMoney(b.amount, currency)} (${b.sharePercent}%)`)
+          .join(', ') || 'None'
+      }`,
+    );
+  }
+
+  if (scopes.includes('todos')) {
+    const activeTodos = store.todos.filter((t) => !t.completed);
+    contextLines.push(
+      `- Active tasks (${activeTodos.length}): ${
+        activeTodos
+          .slice(0, 6)
+          .map((t) => `${t.title}${t.dueDate ? ` (due ${t.dueDate})` : ''}`)
+          .join('; ') || 'None'
+      }`,
+    );
+  }
+
+  if (scopes.includes('shopping')) {
+    const pendingShop = store.shoppingItems.filter((i) => !i.checked);
+    contextLines.push(
+      `- Shopping list (${pendingShop.length} pending): ${
+        pendingShop
+          .slice(0, 8)
+          .map((i) => `${i.name} (${i.quantity} ${i.unit})`)
+          .join(', ') || 'Empty'
+      }`,
+    );
+  }
+
+  if (scopes.includes('crm')) {
+    const dueFollowups = store.contacts.filter(
+      (c) => !!c.followUpDate && c.followUpDate <= todayIso(),
+    );
+    contextLines.push(
+      `- Army CRM: ${store.contacts.length} contacts, ${dueFollowups.length} follow-ups due today (${
+        dueFollowups.map((c) => `${c.rank} ${c.fullName}`).join(', ') || 'none'
+      }).`,
+    );
+  }
+
+  const toolHints: string[] = [];
+  if (scopes.includes('finance')) {
+    toolHints.push(
+      `<<<ACTION {"type":"add_expense","amount":50,"title":"Coffee","category":"Food & Dining"}>>>`,
+      `<<<ACTION {"type":"add_income","amount":1000,"title":"Bonus","category":"Salary"}>>>`,
+    );
+  }
+  if (scopes.includes('shopping')) {
+    toolHints.push(`<<<ACTION {"type":"add_shopping","name":"Milk","quantity":"2"}>>>`);
+  }
+  if (scopes.includes('todos')) {
+    toolHints.push(
+      `<<<ACTION {"type":"add_todo","title":"Call dentist","priority":"high","dueDate":"${tomorrowIso()}"}>>>`,
+    );
+  }
+  if (toolHints.length > 0) {
+    contextLines.push(
+      `When the user asks to add/log items into the app, append one or more exact action tags at the end of your reply:\n${toolHints.join(
+        '\n',
+      )}`,
+    );
+  }
+
+  return contextLines.join('\n');
+}
+
+async function callGeminiModel(
+  apiKey: string,
+  preferredModel: string,
+  systemInstruction: string,
+  userPrompt: string,
+  history: AssistantMessage[],
+): Promise<{ ok: boolean; rawText: string; usedModel: string }> {
+  const candidates = [
+    preferredModel,
+    ...GEMINI_FALLBACK_CHAIN.filter((m) => m !== preferredModel),
+  ];
 
   const recentTurns = history
     .filter((m) => m.id !== 'welcome')
@@ -366,7 +525,7 @@ async function askOptionalGemini(
 
   let lastError = 'Could not reach Gemini API.';
 
-  for (const model of GEMINI_MODEL_CANDIDATES) {
+  for (const model of candidates) {
     try {
       const res = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
@@ -376,7 +535,7 @@ async function askOptionalGemini(
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            system_instruction: { parts: [{ text: systemContext }] },
+            system_instruction: { parts: [{ text: systemInstruction }] },
             contents: [
               ...recentTurns,
               { role: 'user', parts: [{ text: userPrompt }] },
@@ -384,26 +543,16 @@ async function askOptionalGemini(
           }),
         },
       );
-
       const data = (await res.json().catch(() => ({}))) as GeminiResponse;
-
       if (res.ok) {
         const rawText = extractGeminiText(data);
         if (rawText) {
-          const { cleanText, links } = applyStructuredActions(rawText, store);
-          return {
-            ok: true,
-            text: cleanText || 'Done!',
-            links: links.length > 0 ? links : undefined,
-          };
+          return { ok: true, rawText, usedModel: model };
         }
       }
-
       lastError = data.error?.message
-        ? `Gemini (${model}) returned HTTP ${res.status}: ${data.error.message}`
-        : `Gemini (${model}) returned HTTP ${res.status}.`;
-
-      // Don't burn retries if the API key itself is invalid or blocked
+        ? `Gemini (${model}) HTTP ${res.status}: ${data.error.message}`
+        : `Gemini (${model}) HTTP ${res.status}`;
       if (
         res.status === 400 &&
         /api key|invalid/i.test(data.error?.message ?? '')
@@ -411,19 +560,202 @@ async function askOptionalGemini(
         break;
       }
     } catch (err) {
-      lastError = err instanceof Error ? err.message : 'Network request failed.';
+      lastError = err instanceof Error ? err.message : 'Network error';
     }
   }
 
-  return { ok: false, text: lastError };
+  return { ok: false, rawText: lastError, usedModel: preferredModel };
+}
+
+async function callOpenAICompatible(
+  endpointUrl: string,
+  apiKey: string,
+  modelId: string,
+  systemInstruction: string,
+  userPrompt: string,
+  history: AssistantMessage[],
+  extraHeaders?: Record<string, string>,
+): Promise<{ ok: boolean; rawText: string; usedModel: string }> {
+  const recentTurns = history
+    .filter((m) => m.id !== 'welcome')
+    .slice(-8)
+    .map((m) => ({
+      role: m.role === 'user' ? 'user' : 'assistant',
+      content: m.text,
+    }));
+
+  try {
+    const res = await fetch(endpointUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+        ...(extraHeaders ?? {}),
+      },
+      body: JSON.stringify({
+        model: modelId,
+        messages: [
+          { role: 'system', content: systemInstruction },
+          ...recentTurns,
+          { role: 'user', content: userPrompt },
+        ],
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as OpenAIChatResponse;
+    if (res.ok) {
+      const rawText = extractOpenAIText(data);
+      if (rawText) {
+        return { ok: true, rawText, usedModel: modelId };
+      }
+    }
+    return {
+      ok: false,
+      rawText: data.error?.message
+        ? `${modelId} HTTP ${res.status}: ${data.error.message}`
+        : `${modelId} HTTP ${res.status}`,
+      usedModel: modelId,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      rawText: err instanceof Error ? err.message : 'Network error',
+      usedModel: modelId,
+    };
+  }
+}
+
+/**
+ * Executes a single specialized agent (used for both 1-on-1 agent chat and parallel Crew Dispatch).
+ */
+export async function runAgentMission(
+  agent: AgentProfile,
+  prompt: string,
+  store: AppStore,
+  history: AssistantMessage[] = [],
+): Promise<AgentRunResult> {
+  const started = Date.now();
+  const systemInstruction = buildSystemInstruction(store, agent);
+
+  const geminiKey = store.settings.geminiApiKey?.trim() || '';
+  const openRouterKey = store.settings.openRouterApiKey?.trim() || '';
+  const customBase = store.settings.customApiBaseUrl?.trim() || '';
+  const customKey = store.settings.customApiKey?.trim() || '';
+
+  let result: { ok: boolean; rawText: string; usedModel: string };
+  let fallbackNotice = '';
+
+  if (agent.provider === 'gemini') {
+    if (!geminiKey) {
+      return {
+        ok: false,
+        text: 'Add your Gemini API key in Settings to run this agent.',
+        usedModel: agent.modelId,
+        elapsedMs: Date.now() - started,
+        actionsApplied: 0,
+      };
+    }
+    result = await callGeminiModel(
+      geminiKey,
+      agent.modelId || 'gemini-3.8-flash',
+      systemInstruction,
+      prompt,
+      history,
+    );
+  } else if (agent.provider === 'openrouter') {
+    if (openRouterKey) {
+      result = await callOpenAICompatible(
+        'https://openrouter.ai/api/v1/chat/completions',
+        openRouterKey,
+        agent.modelId || 'openrouter/free',
+        systemInstruction,
+        prompt,
+        history,
+        {
+          'HTTP-Referer':
+            typeof window !== 'undefined' ? window.location.origin : 'https://lifeapp.github.io',
+          'X-Title': 'LifeApp',
+        },
+      );
+    } else if (geminiKey) {
+      // Seamless fallback so the starter crew works immediately with just a Gemini key!
+      result = await callGeminiModel(
+        geminiKey,
+        'gemini-3.8-flash',
+        systemInstruction,
+        prompt,
+        history,
+      );
+      fallbackNotice = `\n\n(Ran on ${result.usedModel} — add a free OpenRouter key in Settings to run ${agent.modelId})`;
+    } else {
+      return {
+        ok: false,
+        text: `Add a free OpenRouter key (or Gemini key) in Settings to run ${agent.modelId}.`,
+        usedModel: agent.modelId,
+        elapsedMs: Date.now() - started,
+        actionsApplied: 0,
+      };
+    }
+  } else {
+    // Custom OpenAI-compatible endpoint (Groq, Moonshot direct, Ollama, etc.)
+    if (!customBase) {
+      return {
+        ok: false,
+        text: 'Set a Custom API Base URL in Settings (e.g. https://api.groq.com/openai/v1) for this agent.',
+        usedModel: agent.modelId,
+        elapsedMs: Date.now() - started,
+        actionsApplied: 0,
+      };
+    }
+    const url = customBase.endsWith('/chat/completions')
+      ? customBase
+      : `${customBase.replace(/\/+$/, '')}/chat/completions`;
+    result = await callOpenAICompatible(
+      url,
+      customKey,
+      agent.modelId,
+      systemInstruction,
+      prompt,
+      history,
+    );
+  }
+
+  const elapsedMs = Date.now() - started;
+
+  if (!result.ok) {
+    return {
+      ok: false,
+      text: result.rawText,
+      usedModel: result.usedModel,
+      elapsedMs,
+      actionsApplied: 0,
+    };
+  }
+
+  const { cleanText, links, actionsApplied } = applyStructuredActions(
+    result.rawText,
+    store,
+    agent.scopes,
+  );
+
+  return {
+    ok: true,
+    text: `${cleanText || 'Done.'}${fallbackNotice}`,
+    usedModel: result.usedModel,
+    elapsedMs,
+    links: links.length > 0 ? links : undefined,
+    actionsApplied,
+  };
 }
 
 export async function runAssistantCommand(
   rawInput: string,
   store: AppStore,
   history: AssistantMessage[] = [],
+  activeAgent?: AgentProfile | null,
 ): Promise<{
   text: string;
+  agentName?: string;
+  modelLabel?: string;
   links?: AssistantActionLink[];
   suggestedModule?: AppModuleId;
 }> {
@@ -431,19 +763,24 @@ export async function runAssistantCommand(
   const lower = input.toLowerCase();
   const currency = store.settings.currency ?? 'ILS';
   const monthKey = getMonthKey(todayIso());
-  const hasGeminiKey = Boolean(store.settings.geminiApiKey?.trim());
+  const hasAnyKey = Boolean(
+    store.settings.geminiApiKey?.trim() ||
+      store.settings.openRouterApiKey?.trim() ||
+      store.settings.customApiBaseUrl?.trim(),
+  );
 
-  // 1. Help / capabilities
+  // 1. Help
   if (/^(help|\?|what can you do|commands)$/.test(lower)) {
     return {
       text: [
-        'I can update your app data live on the fly:',
+        'Instant offline commands:',
         '• Expenses: "spent 48 on coffee" or "paid 240 gas"',
         '• Income: "income 9500 salary" or "got 1200 reserve"',
-        '• Spending & tips: "how much did I spend?" or "tips to save money"',
         '• Shopping: "buy milk x2, eggs, bread"',
         '• To-Do: "todo call dentist tomorrow high"',
         '• Army CRM: "find Omer" or "log Daniel confirmed pickup"',
+        '',
+        'Or pick any specialist in the Crew bar (or Dispatch multiple agents in parallel) to chat naturally with Gemini, Kimi K2.5/K3, GLM 5.3, or Nemotron.',
       ].join('\n'),
     };
   }
@@ -460,7 +797,7 @@ export async function runAssistantCommand(
 
     return {
       text:
-        'I can update your live expenses, shopping, tasks, and contacts right here — but rewriting the app’s source code still happens in Antigravity (since GitHub Pages serves a static app). You can copy this request for Antigravity or log it as a GitHub Issue in one tap:',
+        'I can update your live expenses, shopping, tasks, and contacts right here — but rewriting the app’s source code still happens in Antigravity. Copy this request or log a GitHub Issue in one tap:',
       links: [
         { label: 'Copy for Antigravity', action: 'copy-feature', target: input },
         { label: 'Open GitHub Issue', action: 'github-issue', target: issueUrl },
@@ -468,7 +805,7 @@ export async function runAssistantCommand(
     };
   }
 
-  // 3. Log Expense
+  // 3. Instant local Expense logging
   const expenseMatch = input.match(
     /^(?:spent|paid|expense|cost|bought|-)\s*[₪$€]?\s*(\d+(?:[.,]\d+)?)\s*(?:[₪$€]|nis|ils|usd)?\s*(?:on|for|at)?\s*(.*)$/i,
   );
@@ -508,13 +845,14 @@ export async function runAssistantCommand(
           updatedReport.totalExpenses,
           currency,
         )} · Net: ${formatMoney(updatedReport.netBalance, currency)}.`,
+        modelLabel: 'Instant Local',
         links: [{ label: 'Open Money', action: 'navigate', target: 'finance' }],
         suggestedModule: 'finance',
       };
     }
   }
 
-  // 4. Log Income
+  // 4. Instant local Income logging
   const incomeMatch = input.match(
     /^(?:income|earned|received|got|made|\+)\s*[₪$€]?\s*(\d+(?:[.,]\d+)?)\s*(?:[₪$€]|nis|ils|usd)?\s*(?:from|for)?\s*(.*)$/i,
   );
@@ -532,13 +870,14 @@ export async function runAssistantCommand(
       });
       return {
         text: `Logged income: +${formatMoney(amount, currency)} for "${desc}" (${cat}).`,
+        modelLabel: 'Instant Local',
         links: [{ label: 'Open Money', action: 'navigate', target: 'finance' }],
         suggestedModule: 'finance',
       };
     }
   }
 
-  // 5. Add Shopping items
+  // 5. Instant local Shopping items
   const shopMatch =
     input.match(/^(?:buy|shopping|grocery|groceries)\s+(.+)$/i) ||
     input.match(/^add\s+(.+?)\s+to\s+(?:my\s+)?(?:shopping|groceries|list)$/i);
@@ -575,13 +914,14 @@ export async function runAssistantCommand(
     if (addedNames.length > 0) {
       return {
         text: `Added to Shopping: ${addedNames.join(', ')}.`,
+        modelLabel: 'Instant Local',
         links: [{ label: 'Open Shopping', action: 'navigate', target: 'shopping' }],
         suggestedModule: 'shopping',
       };
     }
   }
 
-  // 6. Add To-Do task
+  // 6. Instant local To-Do task
   const todoMatch = input.match(
     /^(?:todo|to-do|task|remind me to|remind me)\s+(.+)$/i,
   );
@@ -615,13 +955,14 @@ export async function runAssistantCommand(
         text: `Added task: "${cleanTitle}" (${cat}${
           priority === 'high' ? ', High priority' : ''
         }${dueDate ? `, due ${dueDate}` : ''}).`,
+        modelLabel: 'Instant Local',
         links: [{ label: 'Open To-Do', action: 'navigate', target: 'todos' }],
         suggestedModule: 'todos',
       };
     }
   }
 
-  // 7. Log interaction to an Army Contact
+  // 7. Instant local CRM log / lookup
   const logMatch = input.match(/^log\s+(\S+)\s+(.+)$/i);
   if (logMatch) {
     const matches = findMatchingContacts(store.contacts, logMatch[1]);
@@ -633,13 +974,13 @@ export async function runAssistantCommand(
       });
       return {
         text: `Logged note on ${target.rank ? `${target.rank} ` : ''}${target.fullName}: "${logMatch[2].trim()}".`,
+        modelLabel: 'Instant Local',
         links: [{ label: 'Open Contacts', action: 'navigate', target: 'crm' }],
         suggestedModule: 'crm',
       };
     }
   }
 
-  // 8. Find / Call Army Contact
   const contactMatch = input.match(/^(?:find|call|contact|phone|whatsapp)\s+(.+)$/i);
   if (contactMatch) {
     const matches = findMatchingContacts(store.contacts, contactMatch[1]);
@@ -662,13 +1003,51 @@ export async function runAssistantCommand(
       }${c.baseLocation ? ` · ${c.baseLocation}` : ''}\nPhone: ${
         c.phone || 'Not saved'
       }${c.callsign ? ` · Callsign: ${c.callsign}` : ''}`,
+      modelLabel: 'Instant Local',
       links,
     };
   }
 
-  // 9. Offline quick spending summary & tips (when no Gemini key or short preset query)
+  // 8. If an active Agent OR any AI key is configured, route through the multi-provider agent engine!
+  if (hasAnyKey) {
+    const selectedAgent: AgentProfile = activeAgent ?? {
+      id: 'default_assistant',
+      name: 'LifeApp Assistant',
+      role: 'General Assistant',
+      provider: store.settings.geminiApiKey?.trim()
+        ? 'gemini'
+        : store.settings.openRouterApiKey?.trim()
+          ? 'openrouter'
+          : 'custom',
+      modelId: store.settings.geminiApiKey?.trim()
+        ? 'gemini-3.8-flash'
+        : 'openrouter/free',
+      systemPrompt:
+        'You are a concise, practical personal assistant inside LifeApp on iPhone Duo.',
+      trainingRules: [],
+      scopes: ['finance', 'shopping', 'todos', 'crm'],
+      enabled: true,
+      createdAt: '',
+    };
+
+    const run = await runAgentMission(selectedAgent, input, store, history);
+    if (run.ok) {
+      return {
+        text: run.text,
+        agentName: selectedAgent.name,
+        modelLabel: run.usedModel,
+        links: run.links,
+      };
+    }
+    return {
+      text: `Model error (${run.usedModel}):\n${run.text}\n\nCheck your API keys in Settings or switch this agent's model in the Crew tab.`,
+      agentName: selectedAgent.name,
+      links: [{ label: 'Open Settings', action: 'navigate', target: 'settings' }],
+    };
+  }
+
+  // 9. Offline spending summary & tips fallback when zero API keys are configured
   if (
-    !hasGeminiKey &&
     /(save|saving|tips|spend less|spending|spent|money|budget|balance|income|summary|breakdown|expense)/.test(
       lower,
     )
@@ -686,6 +1065,7 @@ export async function runAssistantCommand(
         .map((t) => `• ${t.title} — ${t.detail}`);
       return {
         text: `Saving tips for ${monthKey}:\n${tipLines.join('\n')}`,
+        modelLabel: 'Offline Engine',
         links: [{ label: 'Open Money', action: 'navigate', target: 'finance' }],
       };
     }
@@ -707,30 +1087,13 @@ export async function runAssistantCommand(
           ? ` (${report.savingsRatePercent}% saved)`
           : ''
       }${topCats ? `\n\nTop spending:\n• ${topCats}` : ''}`,
+      modelLabel: 'Offline Engine',
       links: [{ label: 'Open Money', action: 'navigate', target: 'finance' }],
     };
   }
 
-  // 10. Gemini API conversation & smart action execution when API key is configured
-  if (hasGeminiKey) {
-    const ai = await askOptionalGemini(
-      store.settings.geminiApiKey.trim(),
-      input,
-      store,
-      history,
-    );
-    if (ai.ok) {
-      return { text: ai.text, links: ai.links };
-    }
-    return {
-      text: `Gemini API error:\n${ai.text}\n\nCheck your key in Settings (or tap "Test Key"). Offline shortcuts like "spent 45 on coffee" still work anytime.`,
-      links: [{ label: 'Open Settings', action: 'navigate', target: 'settings' }],
-    };
-  }
-
-  // Fallback when no Gemini key is set
   return {
     text:
-      'I didn’t recognize that as a quick action. Try:\n• "spent 45 on coffee"\n• "income 9000 salary"\n• "buy milk x2, bread"\n• "todo pack gear tomorrow high"\n• "tips to save money"\n• "find Omer"\n\nOr add a Gemini API key in Settings for full chat.',
+      'I didn’t recognize that as a quick command. Try "spent 45 on coffee", "buy milk x2", "todo pack gear tomorrow", or add a free Gemini / OpenRouter key in Settings to unlock all models & your Agent Crew.',
   };
 }

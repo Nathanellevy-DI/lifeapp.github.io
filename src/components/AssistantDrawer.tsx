@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Linking,
   Pressable,
@@ -9,9 +9,15 @@ import {
   View,
 } from 'react-native';
 import {
+  Bot,
   Check,
+  Cpu,
   MessageSquare,
+  Pencil,
+  Play,
+  Plus,
   Send,
+  Trash2,
   X,
 } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
@@ -21,8 +27,15 @@ import {
   type AppStore,
 } from '../store/useAppStore';
 import { FONT_MONO, FONT_SANS, RADII } from '../theme/tokens';
-import type { AppModuleId } from '../types/models';
 import {
+  MODEL_PRESETS,
+  type AIProviderId,
+  type AgentProfile,
+  type AgentToolScope,
+  type AppModuleId,
+} from '../types/models';
+import {
+  runAgentMission,
   runAssistantCommand,
   type AssistantActionLink,
   type AssistantMessage,
@@ -36,6 +49,20 @@ interface AssistantDrawerProps {
   onNavigateModule: (mod: AppModuleId) => void;
 }
 
+type DrawerTab = 'chat' | 'crew' | 'dispatch';
+
+interface DispatchCardState {
+  agentId: string;
+  agentName: string;
+  modelId: string;
+  status: 'running' | 'done' | 'error';
+  text: string;
+  usedModel?: string;
+  elapsedMs?: number;
+  actionsApplied?: number;
+  links?: AssistantActionLink[];
+}
+
 const QUICK_PROMPTS = [
   'How much did I spend?',
   'Tips to save money',
@@ -43,6 +70,13 @@ const QUICK_PROMPTS = [
   'Buy milk x2, eggs',
   'Todo pack gear tomorrow high',
 ] as const;
+
+const ALL_SCOPES: ReadonlyArray<{ id: AgentToolScope; label: string }> = [
+  { id: 'finance', label: 'Money' },
+  { id: 'shopping', label: 'Shop' },
+  { id: 'todos', label: 'To-Do' },
+  { id: 'crm', label: 'CRM' },
+];
 
 export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
   open,
@@ -52,6 +86,10 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
   onNavigateModule,
 }) => {
   const { theme } = useTheme();
+  const [tab, setTab] = useState<DrawerTab>('chat');
+
+  // --- Chat tab state ---
+  const [selectedAgentId, setSelectedAgentId] = useState<string>('auto');
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [copiedFlag, setCopiedFlag] = useState(false);
@@ -61,14 +99,52 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
       role: 'assistant',
       createdAt: new Date().toISOString(),
       text:
-        'Ready. Tell me what you spent, earned, need to buy, or want to get done — I’ll update your app live.\nType "help" for all shortcuts, or ask "tips to save money".',
+        'Ready. Chat with any specialist in your Crew, run instant shortcuts ("spent 45 on coffee", "buy milk x2"), or switch to Dispatch to run multiple agents in parallel.',
     },
   ]);
 
+  // --- Crew Trainer state ---
+  const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
+  const [creatingAgent, setCreatingAgent] = useState(false);
+  const [draftName, setDraftName] = useState('');
+  const [draftRole, setDraftRole] = useState('');
+  const [draftProvider, setDraftProvider] = useState<AIProviderId>('openrouter');
+  const [draftModelId, setDraftModelId] = useState('openrouter/free');
+  const [draftPrompt, setDraftPrompt] = useState('');
+  const [draftScopes, setDraftScopes] = useState<AgentToolScope[]>([
+    'finance',
+    'todos',
+  ]);
+  const [newRuleText, setNewRuleText] = useState('');
+
+  // --- Parallel Dispatch state ---
+  const [dispatchMission, setDispatchMission] = useState('');
+  const [armedAgentIds, setArmedAgentIds] = useState<string[]>(() =>
+    store.agents.slice(0, 3).map((a) => a.id),
+  );
+  const [dispatching, setDispatching] = useState(false);
+  const [dispatchResults, setDispatchResults] = useState<DispatchCardState[]>([]);
+
   const scrollRef = useRef<unknown>(null);
+
+  const activeChatAgent = useMemo(
+    () => store.agents.find((a) => a.id === selectedAgentId) ?? null,
+    [store.agents, selectedAgentId],
+  );
+
+  const editingAgent = useMemo(
+    () => store.agents.find((a) => a.id === editingAgentId) ?? null,
+    [store.agents, editingAgentId],
+  );
 
   if (!open) return null;
 
+  const connectedProviders: string[] = [];
+  if (store.settings.geminiApiKey?.trim()) connectedProviders.push('Gemini');
+  if (store.settings.openRouterApiKey?.trim()) connectedProviders.push('OpenRouter');
+  if (store.settings.customApiBaseUrl?.trim()) connectedProviders.push('Custom');
+
+  // --- Chat Handlers ---
   const sendPrompt = async (promptText: string) => {
     const trimmed = promptText.trim();
     if (!trimmed || busy) return;
@@ -84,11 +160,18 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
     setBusy(true);
 
     try {
-      const result = await runAssistantCommand(trimmed, store, messages);
+      const result = await runAssistantCommand(
+        trimmed,
+        store,
+        messages,
+        activeChatAgent,
+      );
       const replyMsg: AssistantMessage = {
         id: `a_${Date.now() + 1}`,
         role: 'assistant',
         text: result.text,
+        agentName: result.agentName,
+        modelLabel: result.modelLabel,
         links: result.links,
         createdAt: new Date().toISOString(),
       };
@@ -131,21 +214,476 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
     }
   };
 
-  // On unfolded iPhone Duo, dock cleanly on the right half of the center fold beside the rail!
+  // --- Crew Trainer Handlers ---
+  const openEditAgent = (agent: AgentProfile) => {
+    setCreatingAgent(false);
+    setEditingAgentId(agent.id);
+    setDraftName(agent.name);
+    setDraftRole(agent.role);
+    setDraftProvider(agent.provider);
+    setDraftModelId(agent.modelId);
+    setDraftPrompt(agent.systemPrompt);
+    setDraftScopes([...agent.scopes]);
+    setNewRuleText('');
+  };
+
+  const openCreateAgent = () => {
+    setEditingAgentId(null);
+    setCreatingAgent(true);
+    setDraftName('');
+    setDraftRole('');
+    setDraftProvider(
+      store.settings.openRouterApiKey?.trim() ? 'openrouter' : 'gemini',
+    );
+    setDraftModelId(
+      store.settings.openRouterApiKey?.trim()
+        ? 'z-ai/glm-5.3:free'
+        : 'gemini-3.8-flash',
+    );
+    setDraftPrompt(
+      'You are a focused specialist assistant. Keep advice concise, concrete, and tailored to the user’s live data.',
+    );
+    setDraftScopes(['todos', 'finance']);
+    setNewRuleText('');
+  };
+
+  const toggleDraftScope = (scope: AgentToolScope) => {
+    setDraftScopes((prev) =>
+      prev.includes(scope) ? prev.filter((s) => s !== scope) : [...prev, scope],
+    );
+  };
+
+  const handleSaveAgent = () => {
+    if (!draftName.trim() || !draftModelId.trim()) return;
+    if (creatingAgent) {
+      const id = store.addAgent({
+        name: draftName.trim(),
+        role: draftRole.trim() || 'Specialist Agent',
+        provider: draftProvider,
+        modelId: draftModelId.trim(),
+        systemPrompt: draftPrompt.trim(),
+        trainingRules: newRuleText.trim() ? [newRuleText.trim()] : [],
+        scopes: draftScopes,
+        enabled: true,
+      });
+      setArmedAgentIds((prev) => [...prev, id]);
+      setCreatingAgent(false);
+      setEditingAgentId(id);
+      setNewRuleText('');
+    } else if (editingAgentId) {
+      if (newRuleText.trim()) {
+        store.addAgentTrainingRule(editingAgentId, newRuleText.trim());
+        setNewRuleText('');
+      }
+      store.updateAgent(editingAgentId, {
+        name: draftName.trim(),
+        role: draftRole.trim() || 'Specialist Agent',
+        provider: draftProvider,
+        modelId: draftModelId.trim(),
+        systemPrompt: draftPrompt.trim(),
+        scopes: draftScopes,
+      });
+      setEditingAgentId(null);
+    }
+  };
+
+  // --- Parallel Dispatch Handlers ---
+  const toggleArmedAgent = (id: string) => {
+    setArmedAgentIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  };
+
+  const handleRunParallelDispatch = async () => {
+    const mission = dispatchMission.trim();
+    const targets = store.agents.filter((a) => armedAgentIds.includes(a.id));
+    if (!mission || targets.length === 0 || dispatching) return;
+
+    setDispatching(true);
+    setDispatchResults(
+      targets.map((a) => ({
+        agentId: a.id,
+        agentName: a.name,
+        modelId: a.modelId,
+        status: 'running',
+        text: 'Running mission...',
+      })),
+    );
+
+    await Promise.all(
+      targets.map(async (agent) => {
+        const res = await runAgentMission(agent, mission, store, []);
+        setDispatchResults((prev) =>
+          prev.map((card) =>
+            card.agentId === agent.id
+              ? {
+                  ...card,
+                  status: res.ok ? 'done' : 'error',
+                  text: res.text,
+                  usedModel: res.usedModel,
+                  elapsedMs: res.elapsedMs,
+                  actionsApplied: res.actionsApplied,
+                  links: res.links,
+                }
+              : card,
+          ),
+        );
+      }),
+    );
+
+    setDispatching(false);
+  };
+
   const rightRailOffset = layout.railEdge === 'right' ? layout.railWidth : 0;
   const dockedRightWidth = layout.isDualPane
     ? Math.max(
-        340,
+        350,
         layout.width - layout.railWidth - layout.leftPaneWidth - layout.hingeGutter,
       )
     : undefined;
+
+  const renderCrewTrainerForm = () => {
+    const filteredPresets = MODEL_PRESETS.filter(
+      (p) => draftProvider === 'custom' || p.provider === draftProvider,
+    );
+
+    return (
+      <ScrollView
+        style={[styles.tabBodyScroll, { backgroundColor: theme.bg }]}
+        contentContainerStyle={styles.crewScrollContent}
+        keyboardShouldPersistTaps="handled"
+      >
+        <View style={styles.trainerHeaderRow}>
+          <Text style={[styles.trainerTitle, { color: theme.ink }]}>
+            {creatingAgent ? 'New Specialist Agent' : `Train · ${editingAgent?.name ?? ''}`}
+          </Text>
+          <Pressable
+            onPress={() => {
+              setCreatingAgent(false);
+              setEditingAgentId(null);
+            }}
+            style={styles.inlineCloseBtn}
+          >
+            <Text style={[styles.inlineCloseText, { color: theme.inkSecondary }]}>
+              Back
+            </Text>
+          </Pressable>
+        </View>
+
+        <View
+          style={[
+            styles.trainerCard,
+            { backgroundColor: theme.surface, borderColor: theme.border },
+          ]}
+        >
+          <Text style={[styles.fieldLabel, { color: theme.inkSecondary }]}>
+            Agent Name
+          </Text>
+          <TextInput
+            value={draftName}
+            onChangeText={setDraftName}
+            placeholder="e.g. Budget Hawk, Meal Prepper"
+            placeholderTextColor={theme.inkMuted}
+            dir="auto"
+            style={[
+              styles.fieldInput,
+              {
+                color: theme.ink,
+                backgroundColor: theme.surfaceSubtle,
+                borderColor: theme.border,
+              },
+            ]}
+          />
+
+          <Text style={[styles.fieldLabel, { color: theme.inkSecondary }]}>
+            Role / Specialty
+          </Text>
+          <TextInput
+            value={draftRole}
+            onChangeText={setDraftRole}
+            placeholder="e.g. Cuts recurring bills & plans meals"
+            placeholderTextColor={theme.inkMuted}
+            dir="auto"
+            style={[
+              styles.fieldInput,
+              {
+                color: theme.ink,
+                backgroundColor: theme.surfaceSubtle,
+                borderColor: theme.border,
+              },
+            ]}
+          />
+
+          <Text style={[styles.fieldLabel, { color: theme.inkSecondary }]}>
+            Provider
+          </Text>
+          <View style={styles.chipWrapRow}>
+            {(
+              [
+                { id: 'gemini', label: 'Gemini' },
+                { id: 'openrouter', label: 'OpenRouter' },
+                { id: 'custom', label: 'Custom URL' },
+              ] as const
+            ).map((p) => {
+              const active = draftProvider === p.id;
+              return (
+                <Pressable
+                  key={p.id}
+                  onPress={() => {
+                    setDraftProvider(p.id);
+                    const first = MODEL_PRESETS.find((m) => m.provider === p.id);
+                    if (first) setDraftModelId(first.id);
+                  }}
+                  style={[
+                    styles.selectPill,
+                    {
+                      backgroundColor: active
+                        ? theme.accent
+                        : theme.surfaceSubtle,
+                      borderColor: active ? theme.accent : theme.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.selectPillText,
+                      { color: active ? theme.accentInk : theme.inkSecondary },
+                    ]}
+                  >
+                    {p.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          <Text style={[styles.fieldLabel, { color: theme.inkSecondary }]}>
+            Model Preset (or type any Model ID below)
+          </Text>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={styles.horizontalScroll}
+            contentContainerStyle={styles.presetRow}
+          >
+            {filteredPresets.map((preset) => {
+              const active = draftModelId === preset.id;
+              return (
+                <Pressable
+                  key={preset.id}
+                  onPress={() => {
+                    setDraftProvider(preset.provider);
+                    setDraftModelId(preset.id);
+                  }}
+                  style={[
+                    styles.selectPill,
+                    {
+                      backgroundColor: active
+                        ? theme.accentSoft
+                        : theme.surfaceSubtle,
+                      borderColor: active ? theme.accent : theme.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.selectPillText,
+                      { color: active ? theme.accentText : theme.ink },
+                    ]}
+                  >
+                    {preset.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+
+          <TextInput
+            value={draftModelId}
+            onChangeText={setDraftModelId}
+            placeholder="e.g. moonshotai/kimi-k2.5 or z-ai/glm-5.3:free"
+            placeholderTextColor={theme.inkMuted}
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={[
+              styles.fieldInput,
+              {
+                color: theme.ink,
+                backgroundColor: theme.surfaceSubtle,
+                borderColor: theme.border,
+                fontFamily: FONT_MONO,
+              },
+            ]}
+          />
+
+          <Text style={[styles.fieldLabel, { color: theme.inkSecondary }]}>
+            System Playbook (How this agent thinks)
+          </Text>
+          <TextInput
+            value={draftPrompt}
+            onChangeText={setDraftPrompt}
+            placeholder="Define this agent's personality, task focus, and output style..."
+            placeholderTextColor={theme.inkMuted}
+            multiline
+            numberOfLines={3}
+            dir="auto"
+            style={[
+              styles.fieldTextArea,
+              {
+                color: theme.ink,
+                backgroundColor: theme.surfaceSubtle,
+                borderColor: theme.border,
+              },
+            ]}
+          />
+
+          <Text style={[styles.fieldLabel, { color: theme.inkSecondary }]}>
+            App Tools Access
+          </Text>
+          <View style={styles.chipWrapRow}>
+            {ALL_SCOPES.map((sc) => {
+              const active = draftScopes.includes(sc.id);
+              return (
+                <Pressable
+                  key={sc.id}
+                  onPress={() => toggleDraftScope(sc.id)}
+                  style={[
+                    styles.selectPill,
+                    {
+                      backgroundColor: active
+                        ? theme.accentSoft
+                        : theme.surfaceSubtle,
+                      borderColor: active ? theme.accent : theme.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.selectPillText,
+                      { color: active ? theme.accentText : theme.inkSecondary },
+                    ]}
+                  >
+                    {sc.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          {/* Persistent Training Rules (Memory) */}
+          <Text style={[styles.fieldLabel, { color: theme.inkSecondary }]}>
+            Training Rules &amp; Learned Preferences
+          </Text>
+          {editingAgent && editingAgent.trainingRules.length > 0 && (
+            <View style={styles.rulesList}>
+              {editingAgent.trainingRules.map((rule, idx) => (
+                <View
+                  key={`${editingAgent.id}_r_${idx}`}
+                  style={[
+                    styles.ruleItem,
+                    {
+                      backgroundColor: theme.surfaceSubtle,
+                      borderColor: theme.border,
+                    },
+                  ]}
+                >
+                  <Text dir="auto" style={[styles.ruleText, { color: theme.ink }]}>
+                    {rule}
+                  </Text>
+                  <Pressable
+                    onPress={() =>
+                      store.removeAgentTrainingRule(editingAgent.id, idx)
+                    }
+                    style={{ padding: 4, cursor: 'pointer' }}
+                  >
+                    <X size={13} color={theme.inkMuted} strokeWidth={2} />
+                  </Pressable>
+                </View>
+              ))}
+            </View>
+          )}
+
+          <View style={styles.addRuleRow}>
+            <TextInput
+              value={newRuleText}
+              onChangeText={setNewRuleText}
+              onSubmitEditing={() => {
+                if (editingAgent && newRuleText.trim()) {
+                  store.addAgentTrainingRule(editingAgent.id, newRuleText);
+                  setNewRuleText('');
+                }
+              }}
+              placeholder="Teach a rule (e.g. Always reply in bullets)..."
+              placeholderTextColor={theme.inkMuted}
+              dir="auto"
+              style={[
+                styles.fieldInput,
+                {
+                  flex: 1,
+                  color: theme.ink,
+                  backgroundColor: theme.surfaceSubtle,
+                  borderColor: theme.border,
+                },
+              ]}
+            />
+            {editingAgent && (
+              <Pressable
+                onPress={() => {
+                  if (newRuleText.trim()) {
+                    store.addAgentTrainingRule(editingAgent.id, newRuleText);
+                    setNewRuleText('');
+                  }
+                }}
+                style={[styles.addRuleBtn, { backgroundColor: theme.accentSoft }]}
+              >
+                <Plus size={16} color={theme.accentText} strokeWidth={2.2} />
+              </Pressable>
+            )}
+          </View>
+
+          <View style={styles.trainerFooterRow}>
+            {editingAgent && store.agents.length > 1 ? (
+              <Pressable
+                onPress={() => {
+                  store.deleteAgent(editingAgent.id);
+                  setEditingAgentId(null);
+                  if (selectedAgentId === editingAgent.id) {
+                    setSelectedAgentId('auto');
+                  }
+                }}
+                style={[styles.deleteAgentBtn, { backgroundColor: theme.dangerSoft }]}
+              >
+                <Trash2 size={14} color={theme.danger} strokeWidth={2} />
+                <Text style={[styles.deleteAgentText, { color: theme.danger }]}>
+                  Delete
+                </Text>
+              </Pressable>
+            ) : (
+              <View />
+            )}
+
+            <Pressable
+              onPress={handleSaveAgent}
+              style={[styles.saveAgentBtn, { backgroundColor: theme.accent }]}
+            >
+              <Text style={[styles.saveAgentText, { color: theme.accentInk }]}>
+                {creatingAgent ? 'Create Agent' : 'Save Agent'}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      </ScrollView>
+    );
+  };
 
   return (
     <View
       style={[
         styles.overlayRoot,
         layout.isDualPane ? styles.overlayDocked : styles.overlayFull,
-        layout.isDualPane && rightRailOffset > 0 ? { right: rightRailOffset } : undefined,
+        layout.isDualPane && rightRailOffset > 0
+          ? { right: rightRailOffset }
+          : undefined,
       ]}
       pointerEvents="box-none"
     >
@@ -171,25 +709,18 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
         <View style={[styles.header, { borderBottomColor: theme.border }]}>
           <View style={styles.headerLeft}>
             <View
-              style={[
-                styles.headerIcon,
-                { backgroundColor: theme.accentSoft },
-              ]}
+              style={[styles.headerIcon, { backgroundColor: theme.accentSoft }]}
             >
-              <MessageSquare
-                size={15}
-                color={theme.accentText}
-                strokeWidth={2}
-              />
+              <Bot size={16} color={theme.accentText} strokeWidth={2} />
             </View>
             <View>
               <Text style={[styles.headerTitle, { color: theme.ink }]}>
-                LifeApp Assistant
+                Agent Crew
               </Text>
               <Text style={[styles.headerSub, { color: theme.inkMuted }]}>
-                {store.settings.geminiApiKey?.trim()
-                  ? 'Live commands + Gemini connected'
-                  : 'Instant on-device commands'}
+                {connectedProviders.length > 0
+                  ? `${store.agents.length} agents · ${connectedProviders.join(' + ')}`
+                  : `${store.agents.length} agents · Offline commands`}
               </Text>
             </View>
           </View>
@@ -197,7 +728,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
           <Pressable
             nativeID="assistant-close-btn"
             accessibilityRole="button"
-            accessibilityLabel="Close Assistant"
+            accessibilityLabel="Close Agent Crew"
             onPress={onClose}
             style={({ pressed }) => [
               styles.closeBtn,
@@ -211,182 +742,782 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
           </Pressable>
         </View>
 
-        {/* Quick prompts */}
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          style={styles.quickPromptScroll}
-          contentContainerStyle={styles.quickPromptRow}
+        {/* 3-Tab Switcher: Chat | Crew | Dispatch */}
+        <View
+          style={[
+            styles.modeTabBar,
+            { backgroundColor: theme.railBg, borderBottomColor: theme.border },
+          ]}
         >
-          {QUICK_PROMPTS.map((q) => (
-            <Pressable
-              key={q}
-              onPress={() => void sendPrompt(q)}
-              style={({ pressed }) => [
-                styles.quickChip,
-                {
-                  backgroundColor: theme.surfaceSubtle,
-                  borderColor: theme.border,
-                  opacity: pressed ? 0.75 : 1,
-                },
-              ]}
-            >
-              <Text style={[styles.quickChipText, { color: theme.inkSecondary }]}>
-                {q}
-              </Text>
-            </Pressable>
-          ))}
-        </ScrollView>
-
-        {/* Messages */}
-        <ScrollView
-          ref={scrollRef as never}
-          style={[styles.messagesScroll, { backgroundColor: theme.bg }]}
-          contentContainerStyle={styles.messagesContent}
-          keyboardShouldPersistTaps="handled"
-        >
-          {messages.map((msg) => {
-            const isUser = msg.role === 'user';
+          {(
+            [
+              { id: 'chat', label: 'Chat', icon: MessageSquare },
+              { id: 'crew', label: `Crew (${store.agents.length})`, icon: Bot },
+              { id: 'dispatch', label: 'Dispatch', icon: Cpu },
+            ] as const
+          ).map((item) => {
+            const active = tab === item.id;
+            const Icon = item.icon;
             return (
-              <View
-                key={msg.id}
+              <Pressable
+                key={item.id}
+                nativeID={`assistant-tab-${item.id}`}
+                onPress={() => setTab(item.id)}
                 style={[
-                  styles.bubbleWrap,
-                  isUser ? styles.bubbleWrapUser : styles.bubbleWrapBot,
-                ]}
-              >
-                <View
-                  style={[
-                    styles.bubble,
-                    isUser
-                      ? { backgroundColor: theme.accent }
-                      : {
-                          backgroundColor: theme.surface,
-                          borderColor: theme.border,
-                          borderWidth: 1,
-                        },
-                  ]}
-                >
-                  <Text
-                    dir="auto"
-                    style={[
-                      styles.bubbleText,
-                      { color: isUser ? theme.accentInk : theme.ink },
-                    ]}
-                  >
-                    {msg.text}
-                  </Text>
-
-                  {msg.links && msg.links.length > 0 && (
-                    <View style={styles.linksRow}>
-                      {msg.links.map((link) => (
-                        <Pressable
-                          key={`${msg.id}_${link.label}`}
-                          accessibilityRole="button"
-                          onPress={() => void handleActionLink(link)}
-                          style={({ pressed }) => [
-                            styles.linkChip,
-                            {
-                              backgroundColor: theme.accentSoft,
-                              opacity: pressed ? 0.75 : 1,
-                            },
-                          ]}
-                        >
-                          {link.action === 'copy-feature' && copiedFlag ? (
-                            <Check
-                              size={12}
-                              color={theme.accentText}
-                              strokeWidth={2.2}
-                            />
-                          ) : null}
-                          <Text
-                            style={[
-                              styles.linkChipText,
-                              { color: theme.accentText },
-                            ]}
-                          >
-                            {link.action === 'copy-feature' && copiedFlag
-                              ? 'Copied!'
-                              : link.label}
-                          </Text>
-                        </Pressable>
-                      ))}
-                    </View>
-                  )}
-                </View>
-              </View>
-            );
-          })}
-          {busy && (
-            <View style={styles.bubbleWrapBot}>
-              <View
-                style={[
-                  styles.bubble,
+                  styles.modeTabBtn,
                   {
-                    backgroundColor: theme.surface,
-                    borderColor: theme.border,
-                    borderWidth: 1,
+                    backgroundColor: active ? theme.surface : 'transparent',
+                    borderColor: active ? theme.border : 'transparent',
                   },
                 ]}
               >
-                <Text style={[styles.thinkingText, { color: theme.inkMuted }]}>
-                  Thinking...
+                <Icon
+                  size={13}
+                  color={active ? theme.accentText : theme.inkMuted}
+                  strokeWidth={2}
+                />
+                <Text
+                  style={[
+                    styles.modeTabText,
+                    {
+                      color: active ? theme.ink : theme.inkMuted,
+                      fontWeight: active ? '600' : '500',
+                    },
+                  ]}
+                >
+                  {item.label}
                 </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        {/* ================= TAB 1: CHAT ================= */}
+        {tab === 'chat' && (
+          <>
+            {/* Specialist Agent Selector */}
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              style={styles.quickPromptScroll}
+              contentContainerStyle={styles.agentStripRow}
+            >
+              <Pressable
+                onPress={() => setSelectedAgentId('auto')}
+                style={[
+                  styles.agentSelectorChip,
+                  {
+                    backgroundColor:
+                      selectedAgentId === 'auto'
+                        ? theme.accent
+                        : theme.surfaceSubtle,
+                    borderColor:
+                      selectedAgentId === 'auto' ? theme.accent : theme.border,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.agentSelectorText,
+                    {
+                      color:
+                        selectedAgentId === 'auto'
+                          ? theme.accentInk
+                          : theme.inkSecondary,
+                    },
+                  ]}
+                >
+                  Auto
+                </Text>
+              </Pressable>
+              {store.agents.map((ag) => {
+                const active = selectedAgentId === ag.id;
+                return (
+                  <Pressable
+                    key={ag.id}
+                    onPress={() => setSelectedAgentId(ag.id)}
+                    style={[
+                      styles.agentSelectorChip,
+                      {
+                        backgroundColor: active
+                          ? theme.accent
+                          : theme.surfaceSubtle,
+                        borderColor: active ? theme.accent : theme.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.agentSelectorText,
+                        { color: active ? theme.accentInk : theme.ink },
+                      ]}
+                    >
+                      {ag.name}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+
+            {/* Quick prompts */}
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              style={[
+                styles.quickPromptScroll,
+                { borderBottomWidth: 1, borderBottomColor: theme.border },
+              ]}
+              contentContainerStyle={styles.quickPromptRow}
+            >
+              {QUICK_PROMPTS.map((q) => (
+                <Pressable
+                  key={q}
+                  onPress={() => void sendPrompt(q)}
+                  style={({ pressed }) => [
+                    styles.quickChip,
+                    {
+                      backgroundColor: theme.surfaceSubtle,
+                      borderColor: theme.border,
+                      opacity: pressed ? 0.75 : 1,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[styles.quickChipText, { color: theme.inkSecondary }]}
+                  >
+                    {q}
+                  </Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+
+            {/* Messages */}
+            <ScrollView
+              ref={scrollRef as never}
+              style={[styles.messagesScroll, { backgroundColor: theme.bg }]}
+              contentContainerStyle={styles.messagesContent}
+              keyboardShouldPersistTaps="handled"
+            >
+              {messages.map((msg) => {
+                const isUser = msg.role === 'user';
+                return (
+                  <View
+                    key={msg.id}
+                    style={[
+                      styles.bubbleWrap,
+                      isUser ? styles.bubbleWrapUser : styles.bubbleWrapBot,
+                    ]}
+                  >
+                    <View
+                      style={[
+                        styles.bubble,
+                        isUser
+                          ? { backgroundColor: theme.accent }
+                          : {
+                              backgroundColor: theme.surface,
+                              borderColor: theme.border,
+                              borderWidth: 1,
+                            },
+                      ]}
+                    >
+                      {!isUser && (msg.agentName || msg.modelLabel) && (
+                        <View style={styles.bubbleMetaRow}>
+                          {!!msg.agentName && (
+                            <Text
+                              style={[
+                                styles.bubbleAgentName,
+                                { color: theme.accentText },
+                              ]}
+                            >
+                              {msg.agentName}
+                            </Text>
+                          )}
+                          {!!msg.modelLabel && (
+                            <Text
+                              style={[
+                                styles.bubbleModelTag,
+                                { color: theme.inkMuted },
+                              ]}
+                            >
+                              {msg.modelLabel}
+                            </Text>
+                          )}
+                        </View>
+                      )}
+
+                      <Text
+                        dir="auto"
+                        style={[
+                          styles.bubbleText,
+                          { color: isUser ? theme.accentInk : theme.ink },
+                        ]}
+                      >
+                        {msg.text}
+                      </Text>
+
+                      {msg.links && msg.links.length > 0 && (
+                        <View style={styles.linksRow}>
+                          {msg.links.map((link) => (
+                            <Pressable
+                              key={`${msg.id}_${link.label}`}
+                              accessibilityRole="button"
+                              onPress={() => void handleActionLink(link)}
+                              style={({ pressed }) => [
+                                styles.linkChip,
+                                {
+                                  backgroundColor: theme.accentSoft,
+                                  opacity: pressed ? 0.75 : 1,
+                                },
+                              ]}
+                            >
+                              {link.action === 'copy-feature' && copiedFlag ? (
+                                <Check
+                                  size={12}
+                                  color={theme.accentText}
+                                  strokeWidth={2.2}
+                                />
+                              ) : null}
+                              <Text
+                                style={[
+                                  styles.linkChipText,
+                                  { color: theme.accentText },
+                                ]}
+                              >
+                                {link.action === 'copy-feature' && copiedFlag
+                                  ? 'Copied!'
+                                  : link.label}
+                              </Text>
+                            </Pressable>
+                          ))}
+                        </View>
+                      )}
+                    </View>
+                  </View>
+                );
+              })}
+              {busy && (
+                <View style={styles.bubbleWrapBot}>
+                  <View
+                    style={[
+                      styles.bubble,
+                      {
+                        backgroundColor: theme.surface,
+                        borderColor: theme.border,
+                        borderWidth: 1,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[styles.thinkingText, { color: theme.inkMuted }]}
+                    >
+                      {activeChatAgent
+                        ? `${activeChatAgent.name} (${activeChatAgent.modelId})...`
+                        : 'Thinking...'}
+                    </Text>
+                  </View>
+                </View>
+              )}
+            </ScrollView>
+
+            {/* Chat Composer */}
+            <View
+              style={[
+                styles.composerBar,
+                {
+                  backgroundColor: theme.surface,
+                  borderTopColor: theme.border,
+                },
+              ]}
+            >
+              <TextInput
+                nativeID="assistant-chat-input"
+                value={input}
+                onChangeText={setInput}
+                onSubmitEditing={() => void sendPrompt(input)}
+                placeholder={
+                  activeChatAgent
+                    ? `Message ${activeChatAgent.name}...`
+                    : 'Spent 45 coffee, buy milk, or ask anything...'
+                }
+                placeholderTextColor={theme.inkMuted}
+                returnKeyType="send"
+                dir="auto"
+                style={[
+                  styles.composerInput,
+                  {
+                    color: theme.ink,
+                    backgroundColor: theme.surfaceSubtle,
+                    borderColor: theme.border,
+                  },
+                ]}
+              />
+              <Pressable
+                nativeID="assistant-send-btn"
+                accessibilityRole="button"
+                accessibilityLabel="Send message"
+                onPress={() => void sendPrompt(input)}
+                style={({ pressed }) => [
+                  styles.sendBtn,
+                  {
+                    backgroundColor: input.trim()
+                      ? theme.accent
+                      : theme.surfaceSubtle,
+                    opacity: pressed ? 0.8 : 1,
+                  },
+                ]}
+              >
+                <Send
+                  size={16}
+                  color={input.trim() ? theme.accentInk : theme.inkMuted}
+                  strokeWidth={2}
+                />
+              </Pressable>
+            </View>
+          </>
+        )}
+
+        {/* ================= TAB 2: CREW FARM & TRAINER ================= */}
+        {tab === 'crew' &&
+          (creatingAgent || editingAgent ? (
+            renderCrewTrainerForm()
+          ) : (
+            <ScrollView
+              style={[styles.tabBodyScroll, { backgroundColor: theme.bg }]}
+              contentContainerStyle={styles.crewScrollContent}
+            >
+              <View style={styles.crewTopRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.crewTitle, { color: theme.ink }]}>
+                    Your Specialist Crew
+                  </Text>
+                  <Text style={[styles.crewSub, { color: theme.inkSecondary }]}>
+                    Assign a model and train rules for each specialist
+                  </Text>
+                </View>
+                <Pressable
+                  nativeID="crew-new-agent-btn"
+                  accessibilityRole="button"
+                  onPress={openCreateAgent}
+                  style={({ pressed }) => [
+                    styles.newAgentBtn,
+                    {
+                      backgroundColor: theme.accent,
+                      opacity: pressed ? 0.85 : 1,
+                    },
+                  ]}
+                >
+                  <Plus size={14} color={theme.accentInk} strokeWidth={2.2} />
+                  <Text
+                    style={[styles.newAgentText, { color: theme.accentInk }]}
+                  >
+                    New
+                  </Text>
+                </Pressable>
+              </View>
+
+              <View style={styles.crewList}>
+                {store.agents.map((agent) => {
+                  const isFree =
+                    agent.provider === 'gemini' ||
+                    agent.modelId.includes(':free') ||
+                    agent.modelId === 'openrouter/free';
+                  return (
+                    <View
+                      key={agent.id}
+                      style={[
+                        styles.agentCard,
+                        {
+                          backgroundColor: theme.surface,
+                          borderColor: theme.border,
+                        },
+                      ]}
+                    >
+                      <View style={styles.agentCardTop}>
+                        <View style={{ flex: 1, minWidth: 0 }}>
+                          <View style={styles.agentCardTitleRow}>
+                            <Text
+                              style={[
+                                styles.agentCardName,
+                                { color: theme.ink },
+                              ]}
+                            >
+                              {agent.name}
+                            </Text>
+                            {isFree && (
+                              <View
+                                style={[
+                                  styles.freeBadge,
+                                  { backgroundColor: theme.accentSoft },
+                                ]}
+                              >
+                                <Text
+                                  style={[
+                                    styles.freeBadgeText,
+                                    { color: theme.accentText },
+                                  ]}
+                                >
+                                  FREE
+                                </Text>
+                              </View>
+                            )}
+                          </View>
+                          <Text
+                            style={[
+                              styles.agentCardRole,
+                              { color: theme.inkSecondary },
+                            ]}
+                          >
+                            {agent.role}
+                          </Text>
+                        </View>
+
+                        <View style={styles.agentCardActions}>
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => {
+                              setSelectedAgentId(agent.id);
+                              setTab('chat');
+                            }}
+                            style={[
+                              styles.agentMiniBtn,
+                              {
+                                backgroundColor: theme.accentSoft,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.agentMiniBtnText,
+                                { color: theme.accentText },
+                              ]}
+                            >
+                              Chat
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={`Train ${agent.name}`}
+                            onPress={() => openEditAgent(agent)}
+                            style={[
+                              styles.agentIconBtn,
+                              {
+                                backgroundColor: theme.surfaceSubtle,
+                                borderColor: theme.border,
+                              },
+                            ]}
+                          >
+                            <Pencil
+                              size={13}
+                              color={theme.inkSecondary}
+                              strokeWidth={2}
+                            />
+                          </Pressable>
+                        </View>
+                      </View>
+
+                      <View style={styles.agentMetaRow}>
+                        <Text
+                          numberOfLines={1}
+                          style={[
+                            styles.agentModelMono,
+                            {
+                              color: theme.inkSecondary,
+                              backgroundColor: theme.surfaceSubtle,
+                            },
+                          ]}
+                        >
+                          {agent.provider} · {agent.modelId}
+                        </Text>
+                        <Text
+                          style={[styles.agentRuleCount, { color: theme.inkMuted }]}
+                        >
+                          {agent.trainingRules.length}{' '}
+                          {agent.trainingRules.length === 1 ? 'rule' : 'rules'}
+                        </Text>
+                      </View>
+                    </View>
+                  );
+                })}
+              </View>
+
+              {!store.settings.openRouterApiKey?.trim() && (
+                <View
+                  style={[
+                    styles.providerHintBox,
+                    {
+                      backgroundColor: theme.surface,
+                      borderColor: theme.border,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.providerHintTitle, { color: theme.ink }]}>
+                    Unlock Kimi K2.5 / K3 &amp; Free Open Models
+                  </Text>
+                  <Text
+                    style={[
+                      styles.providerHintText,
+                      { color: theme.inkSecondary },
+                    ]}
+                  >
+                    Add a free OpenRouter key (openrouter.ai/keys) in Settings to
+                    run GLM 5.3, Nemotron 3.5, Intellect-4, and Kimi directly.
+                    Without it, agents automatically run on your connected Gemini
+                    key.
+                  </Text>
+                  <Pressable
+                    onPress={() => {
+                      onNavigateModule('settings');
+                      if (!layout.isDualPane) onClose();
+                    }}
+                    style={[
+                      styles.linkChip,
+                      {
+                        backgroundColor: theme.accentSoft,
+                        alignSelf: 'flex-start',
+                        marginTop: 6,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[styles.linkChipText, { color: theme.accentText }]}
+                    >
+                      Open Settings → API Keys
+                    </Text>
+                  </Pressable>
+                </View>
+              )}
+            </ScrollView>
+          ))}
+
+        {/* ================= TAB 3: PARALLEL SWARM DISPATCH ================= */}
+        {tab === 'dispatch' && (
+          <ScrollView
+            style={[styles.tabBodyScroll, { backgroundColor: theme.bg }]}
+            contentContainerStyle={styles.crewScrollContent}
+            keyboardShouldPersistTaps="handled"
+          >
+            <View style={{ gap: 4 }}>
+              <Text style={[styles.crewTitle, { color: theme.ink }]}>
+                Parallel Crew Dispatch
+              </Text>
+              <Text style={[styles.crewSub, { color: theme.inkSecondary }]}>
+                Send one mission to multiple specialized models at the same time
+              </Text>
+            </View>
+
+            {/* Arm / disarm agents */}
+            <View style={styles.chipWrapRow}>
+              {store.agents.map((ag) => {
+                const armed = armedAgentIds.includes(ag.id);
+                return (
+                  <Pressable
+                    key={ag.id}
+                    onPress={() => toggleArmedAgent(ag.id)}
+                    style={[
+                      styles.armChip,
+                      {
+                        backgroundColor: armed
+                          ? theme.accentSoft
+                          : theme.surface,
+                        borderColor: armed ? theme.accent : theme.border,
+                      },
+                    ]}
+                  >
+                    <View
+                      style={[
+                        styles.armDot,
+                        {
+                          backgroundColor: armed
+                            ? theme.accent
+                            : theme.borderStrong,
+                        },
+                      ]}
+                    />
+                    <Text
+                      style={[
+                        styles.armChipText,
+                        { color: armed ? theme.accentText : theme.inkSecondary },
+                      ]}
+                    >
+                      {ag.name}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            {/* Mission briefing composer */}
+            <View
+              style={[
+                styles.missionBox,
+                { backgroundColor: theme.surface, borderColor: theme.border },
+              ]}
+            >
+              <TextInput
+                nativeID="dispatch-mission-input"
+                value={dispatchMission}
+                onChangeText={setDispatchMission}
+                placeholder="e.g. Prep my week: audit spending, plan 3 high-protein groceries, and list Sunday base tasks..."
+                placeholderTextColor={theme.inkMuted}
+                multiline
+                numberOfLines={3}
+                dir="auto"
+                style={[styles.missionInput, { color: theme.ink }]}
+              />
+              <View
+                style={[
+                  styles.missionFooter,
+                  { borderTopColor: theme.border },
+                ]}
+              >
+                <Text style={[styles.missionMeta, { color: theme.inkMuted }]}>
+                  {armedAgentIds.length} armed
+                </Text>
+                <Pressable
+                  nativeID="dispatch-run-btn"
+                  accessibilityRole="button"
+                  disabled={
+                    dispatching ||
+                    !dispatchMission.trim() ||
+                    armedAgentIds.length === 0
+                  }
+                  onPress={() => void handleRunParallelDispatch()}
+                  style={({ pressed }) => [
+                    styles.dispatchRunBtn,
+                    {
+                      backgroundColor:
+                        dispatchMission.trim() && armedAgentIds.length > 0
+                          ? theme.accent
+                          : theme.surfaceSubtle,
+                      opacity: pressed || dispatching ? 0.75 : 1,
+                    },
+                  ]}
+                >
+                  <Play
+                    size={13}
+                    color={
+                      dispatchMission.trim() && armedAgentIds.length > 0
+                        ? theme.accentInk
+                        : theme.inkMuted
+                    }
+                    strokeWidth={2.2}
+                  />
+                  <Text
+                    style={[
+                      styles.dispatchRunText,
+                      {
+                        color:
+                          dispatchMission.trim() && armedAgentIds.length > 0
+                            ? theme.accentInk
+                            : theme.inkMuted,
+                      },
+                    ]}
+                  >
+                    {dispatching ? 'Running Crew...' : 'Run in Parallel'}
+                  </Text>
+                </Pressable>
               </View>
             </View>
-          )}
-        </ScrollView>
 
-        {/* Composer */}
-        <View
-          style={[
-            styles.composerBar,
-            {
-              backgroundColor: theme.surface,
-              borderTopColor: theme.border,
-            },
-          ]}
-        >
-          <TextInput
-            nativeID="assistant-chat-input"
-            value={input}
-            onChangeText={setInput}
-            onSubmitEditing={() => void sendPrompt(input)}
-            placeholder="Spent 45 coffee, buy milk, tips..."
-            placeholderTextColor={theme.inkMuted}
-            returnKeyType="send"
-            dir="auto"
-            style={[
-              styles.composerInput,
-              {
-                color: theme.ink,
-                backgroundColor: theme.surfaceSubtle,
-                borderColor: theme.border,
-              },
-            ]}
-          />
-          <Pressable
-            nativeID="assistant-send-btn"
-            accessibilityRole="button"
-            accessibilityLabel="Send command"
-            onPress={() => void sendPrompt(input)}
-            style={({ pressed }) => [
-              styles.sendBtn,
-              {
-                backgroundColor: input.trim()
-                  ? theme.accent
-                  : theme.surfaceSubtle,
-                opacity: pressed ? 0.8 : 1,
-              },
-            ]}
-          >
-            <Send
-              size={16}
-              color={input.trim() ? theme.accentInk : theme.inkMuted}
-              strokeWidth={2}
-            />
-          </Pressable>
-        </View>
+            {/* Live Per-Agent Dispatch Output Deck */}
+            {dispatchResults.length > 0 && (
+              <View style={styles.crewList}>
+                {dispatchResults.map((card) => {
+                  const statusColor =
+                    card.status === 'done'
+                      ? theme.accentText
+                      : card.status === 'error'
+                        ? theme.danger
+                        : theme.amberText;
+
+                  return (
+                    <View
+                      key={card.agentId}
+                      style={[
+                        styles.dispatchCard,
+                        {
+                          backgroundColor: theme.surface,
+                          borderColor: theme.border,
+                        },
+                      ]}
+                    >
+                      <View style={styles.dispatchCardHead}>
+                        <View style={{ flex: 1, minWidth: 0 }}>
+                          <Text
+                            style={[
+                              styles.agentCardName,
+                              { color: theme.ink },
+                            ]}
+                          >
+                            {card.agentName}
+                          </Text>
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              styles.bubbleModelTag,
+                              { color: theme.inkMuted },
+                            ]}
+                          >
+                            {card.usedModel ?? card.modelId}
+                            {card.elapsedMs !== undefined
+                              ? ` · ${(card.elapsedMs / 1000).toFixed(1)}s`
+                              : ''}
+                            {card.actionsApplied && card.actionsApplied > 0
+                              ? ` · ${card.actionsApplied} updated`
+                              : ''}
+                          </Text>
+                        </View>
+                        <Text
+                          style={[
+                            styles.dispatchStatusLabel,
+                            { color: statusColor },
+                          ]}
+                        >
+                          {card.status === 'running'
+                            ? 'RUNNING'
+                            : card.status === 'done'
+                              ? 'DONE'
+                              : 'ERROR'}
+                        </Text>
+                      </View>
+
+                      <Text
+                        dir="auto"
+                        style={[styles.bubbleText, { color: theme.ink }]}
+                      >
+                        {card.text}
+                      </Text>
+
+                      {card.links && card.links.length > 0 && (
+                        <View style={styles.linksRow}>
+                          {card.links.map((link) => (
+                            <Pressable
+                              key={`${card.agentId}_${link.label}`}
+                              onPress={() => void handleActionLink(link)}
+                              style={[
+                                styles.linkChip,
+                                { backgroundColor: theme.accentSoft },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.linkChipText,
+                                  { color: theme.accentText },
+                                ]}
+                              >
+                                {link.label}
+                              </Text>
+                            </Pressable>
+                          ))}
+                        </View>
+                      )}
+                    </View>
+                  );
+                })}
+              </View>
+            )}
+          </ScrollView>
+        )}
       </View>
     </View>
   );
@@ -424,8 +1555,8 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 15,
-    paddingVertical: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
     borderBottomWidth: 1,
     flexShrink: 0,
   },
@@ -459,19 +1590,64 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     cursor: 'pointer',
   },
+  modeTabBar: {
+    flexDirection: 'row',
+    padding: 6,
+    gap: 5,
+    borderBottomWidth: 1,
+    flexShrink: 0,
+  },
+  modeTabBtn: {
+    flex: 1,
+    height: 31,
+    borderRadius: RADII.xs,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    cursor: 'pointer',
+  },
+  modeTabText: {
+    fontFamily: FONT_SANS,
+    fontSize: 12,
+  },
   quickPromptScroll: {
     flexGrow: 0,
     flexShrink: 0,
   },
+  horizontalScroll: {
+    flexGrow: 0,
+    flexShrink: 0,
+  },
+  agentStripRow: {
+    flexDirection: 'row',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingTop: 8,
+    paddingBottom: 4,
+  },
+  agentSelectorChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: RADII.xs,
+    borderWidth: 1,
+    cursor: 'pointer',
+  },
+  agentSelectorText: {
+    fontFamily: FONT_SANS,
+    fontSize: 12,
+    fontWeight: '600',
+  },
   quickPromptRow: {
     flexDirection: 'row',
     gap: 6,
-    paddingHorizontal: 14,
-    paddingVertical: 9,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
   },
   quickChip: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 4.5,
     borderRadius: RADII.pill,
     borderWidth: 1,
     cursor: 'pointer',
@@ -499,11 +1675,27 @@ const styles = StyleSheet.create({
     justifyContent: 'flex-start',
   },
   bubble: {
-    maxWidth: '88%',
+    maxWidth: '90%',
     borderRadius: RADII.md,
     paddingHorizontal: 12,
     paddingVertical: 9,
+    gap: 6,
+  },
+  bubbleMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
     gap: 8,
+    flexWrap: 'wrap',
+  },
+  bubbleAgentName: {
+    fontFamily: FONT_SANS,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  bubbleModelTag: {
+    fontFamily: FONT_MONO,
+    fontSize: 10,
   },
   bubbleText: {
     fontFamily: FONT_SANS,
@@ -512,12 +1704,13 @@ const styles = StyleSheet.create({
   },
   thinkingText: {
     fontFamily: FONT_MONO,
-    fontSize: 12,
+    fontSize: 11.5,
   },
   linksRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     gap: 6,
+    marginTop: 2,
   },
   linkChip: {
     flexDirection: 'row',
@@ -560,5 +1753,359 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     cursor: 'pointer',
+  },
+  tabBodyScroll: {
+    flex: 1,
+  },
+  crewScrollContent: {
+    padding: 14,
+    paddingBottom: 28,
+    gap: 12,
+  },
+  crewTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  crewTitle: {
+    fontFamily: FONT_SANS,
+    fontSize: 16,
+    fontWeight: '700',
+    letterSpacing: -0.25,
+  },
+  crewSub: {
+    fontFamily: FONT_SANS,
+    fontSize: 12,
+    marginTop: 2,
+  },
+  newAgentBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: RADII.sm,
+    cursor: 'pointer',
+  },
+  newAgentText: {
+    fontFamily: FONT_SANS,
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  crewList: {
+    gap: 10,
+  },
+  agentCard: {
+    borderWidth: 1,
+    borderRadius: RADII.md,
+    padding: 12,
+    gap: 9,
+  },
+  agentCardTop: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  agentCardTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexWrap: 'wrap',
+  },
+  agentCardName: {
+    fontFamily: FONT_SANS,
+    fontSize: 14.5,
+    fontWeight: '700',
+  },
+  freeBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: 4,
+  },
+  freeBadgeText: {
+    fontFamily: FONT_MONO,
+    fontSize: 9.5,
+    fontWeight: '700',
+  },
+  agentCardRole: {
+    fontFamily: FONT_SANS,
+    fontSize: 12,
+    marginTop: 2,
+  },
+  agentCardActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  agentMiniBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: RADII.xs,
+    cursor: 'pointer',
+  },
+  agentMiniBtnText: {
+    fontFamily: FONT_SANS,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  agentIconBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: RADII.xs,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    cursor: 'pointer',
+  },
+  agentMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  agentModelMono: {
+    fontFamily: FONT_MONO,
+    fontSize: 10.5,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 5,
+    overflow: 'hidden',
+    flexShrink: 1,
+  },
+  agentRuleCount: {
+    fontFamily: FONT_MONO,
+    fontSize: 10.5,
+    flexShrink: 0,
+  },
+  providerHintBox: {
+    borderWidth: 1,
+    borderRadius: RADII.md,
+    padding: 13,
+    gap: 5,
+  },
+  providerHintTitle: {
+    fontFamily: FONT_SANS,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  providerHintText: {
+    fontFamily: FONT_SANS,
+    fontSize: 12,
+    lineHeight: 18,
+  },
+  trainerHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  trainerTitle: {
+    fontFamily: FONT_SANS,
+    fontSize: 15.5,
+    fontWeight: '700',
+  },
+  inlineCloseBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    cursor: 'pointer',
+  },
+  inlineCloseText: {
+    fontFamily: FONT_SANS,
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  trainerCard: {
+    borderWidth: 1,
+    borderRadius: RADII.md,
+    padding: 14,
+    gap: 8,
+  },
+  fieldLabel: {
+    fontFamily: FONT_SANS,
+    fontSize: 11.5,
+    fontWeight: '600',
+    marginTop: 4,
+  },
+  fieldInput: {
+    height: 40,
+    borderRadius: RADII.sm,
+    borderWidth: 1,
+    paddingHorizontal: 11,
+    fontFamily: FONT_SANS,
+    fontSize: 16,
+    outlineStyle: 'none',
+    minWidth: 0,
+  },
+  fieldTextArea: {
+    minHeight: 74,
+    borderRadius: RADII.sm,
+    borderWidth: 1,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    fontFamily: FONT_SANS,
+    fontSize: 16,
+    outlineStyle: 'none',
+  },
+  chipWrapRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  presetRow: {
+    flexDirection: 'row',
+    gap: 6,
+    paddingVertical: 2,
+  },
+  selectPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: RADII.xs,
+    borderWidth: 1,
+    cursor: 'pointer',
+  },
+  selectPillText: {
+    fontFamily: FONT_SANS,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  rulesList: {
+    gap: 6,
+  },
+  ruleItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: RADII.xs,
+    borderWidth: 1,
+  },
+  ruleText: {
+    flex: 1,
+    fontFamily: FONT_SANS,
+    fontSize: 12.5,
+    lineHeight: 17.5,
+  },
+  addRuleRow: {
+    flexDirection: 'row',
+    gap: 6,
+    alignItems: 'center',
+  },
+  addRuleBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: RADII.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+    cursor: 'pointer',
+  },
+  trainerFooterRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 10,
+  },
+  deleteAgentBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    borderRadius: RADII.sm,
+    cursor: 'pointer',
+  },
+  deleteAgentText: {
+    fontFamily: FONT_SANS,
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  saveAgentBtn: {
+    paddingHorizontal: 16,
+    paddingVertical: 9,
+    borderRadius: RADII.sm,
+    cursor: 'pointer',
+  },
+  saveAgentText: {
+    fontFamily: FONT_SANS,
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  armChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: RADII.pill,
+    borderWidth: 1,
+    cursor: 'pointer',
+  },
+  armDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+  },
+  armChipText: {
+    fontFamily: FONT_SANS,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  missionBox: {
+    borderWidth: 1,
+    borderRadius: RADII.md,
+    overflow: 'hidden',
+  },
+  missionInput: {
+    minHeight: 74,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontFamily: FONT_SANS,
+    fontSize: 16,
+    outlineStyle: 'none',
+  },
+  missionFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderTopWidth: 1,
+  },
+  missionMeta: {
+    fontFamily: FONT_MONO,
+    fontSize: 11.5,
+  },
+  dispatchRunBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 13,
+    paddingVertical: 8,
+    borderRadius: RADII.sm,
+    cursor: 'pointer',
+  },
+  dispatchRunText: {
+    fontFamily: FONT_SANS,
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  dispatchCard: {
+    borderWidth: 1,
+    borderRadius: RADII.md,
+    padding: 12,
+    gap: 8,
+  },
+  dispatchCardHead: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  dispatchStatusLabel: {
+    fontFamily: FONT_MONO,
+    fontSize: 10.5,
+    fontWeight: '700',
   },
 });

@@ -26,7 +26,10 @@ import {
   type CurrencyCode,
   type ThemePreference,
 } from '../../types/models';
-import { testGeminiConnection } from '../../utils/assistantEngine';
+import {
+  testGeminiConnection,
+  testOpenRouterConnection,
+} from '../../utils/assistantEngine';
 
 interface SettingsModuleProps {
   store: AppStore;
@@ -42,6 +45,11 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
   const [confirmReset, setConfirmReset] = useState(false);
   const [testingKey, setTestingKey] = useState(false);
   const [keyTestResult, setKeyTestResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const [testingOpenRouter, setTestingOpenRouter] = useState(false);
+  const [openRouterTestResult, setOpenRouterTestResult] = useState<{
     ok: boolean;
     message: string;
   } | null>(null);
@@ -421,10 +429,10 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
           </View>
         </View>
 
-        {/* Money & Assistant */}
+        {/* Money & AI Providers */}
         <View style={styles.section}>
           <Text style={[styles.sectionKicker, { color: theme.inkMuted }]}>
-            MONEY &amp; ASSISTANT
+            MONEY &amp; AI PROVIDERS
           </Text>
           <View
             style={[
@@ -515,16 +523,17 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
             <View style={styles.cardRowVertical}>
               <View>
                 <Text style={[styles.rowTitle, { color: theme.ink }]}>
-                  Optional Gemini API Key (Gemini 3.8 Flash)
+                  Google Gemini API Key (Free Tier)
                 </Text>
                 <Text style={[styles.rowDesc, { color: theme.inkSecondary }]}>
-                  Built-in quick commands run locally offline with no key. Add
-                  your own Gemini key (stored only on this device) for open-ended
-                  financial coaching via Gemini 3.8 Flash.
+                  Powers Gemini 3.8 Flash, 3.5 Flash-Lite, and Helium agents
+                  (stored only on this device). Built-in quick commands also work
+                  offline without a key.
                 </Text>
               </View>
               <View style={styles.apiKeyRow}>
                 <TextInput
+                  nativeID="settings-gemini-key-input"
                   value={store.settings.geminiApiKey ?? ''}
                   onChangeText={(val) => {
                     store.updateSettings({ geminiApiKey: val.trim() });
@@ -582,6 +591,138 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
                   {keyTestResult.message}
                 </Text>
               )}
+            </View>
+
+            <View style={[styles.divider, { backgroundColor: theme.border }]} />
+
+            <View style={styles.cardRowVertical}>
+              <View>
+                <Text style={[styles.rowTitle, { color: theme.ink }]}>
+                  OpenRouter API Key (Kimi K2.5 / K3 &amp; Free Models)
+                </Text>
+                <Text style={[styles.rowDesc, { color: theme.inkSecondary }]}>
+                  Get a free key at openrouter.ai/keys (no card needed for :free
+                  models) to unlock Auto-Free, GLM 5.3, Nemotron 3.5, Intellect-4,
+                  and Moonshot Kimi K2.5 / K3.
+                </Text>
+              </View>
+              <View style={styles.apiKeyRow}>
+                <TextInput
+                  nativeID="settings-openrouter-key-input"
+                  value={store.settings.openRouterApiKey ?? ''}
+                  onChangeText={(val) => {
+                    store.updateSettings({ openRouterApiKey: val.trim() });
+                    setOpenRouterTestResult(null);
+                  }}
+                  placeholder="sk-or-v1-... (optional)"
+                  placeholderTextColor={theme.inkMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={[
+                    styles.apiKeyInput,
+                    {
+                      flex: 1,
+                      color: theme.ink,
+                      backgroundColor: theme.surfaceSubtle,
+                      borderColor: theme.border,
+                    },
+                  ]}
+                />
+                <Pressable
+                  nativeID="settings-test-openrouter-btn"
+                  accessibilityRole="button"
+                  disabled={testingOpenRouter}
+                  onPress={async () => {
+                    setTestingOpenRouter(true);
+                    setOpenRouterTestResult(null);
+                    const res = await testOpenRouterConnection(
+                      store.settings.openRouterApiKey ?? '',
+                    );
+                    setOpenRouterTestResult({
+                      ok: res.ok,
+                      message: res.message,
+                    });
+                    setTestingOpenRouter(false);
+                  }}
+                  style={({ pressed }) => [
+                    styles.testKeyBtn,
+                    {
+                      backgroundColor: theme.accent,
+                      opacity: pressed || testingOpenRouter ? 0.7 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.testKeyBtnText, { color: theme.accentInk }]}>
+                    {testingOpenRouter ? 'Testing...' : 'Test Key'}
+                  </Text>
+                </Pressable>
+              </View>
+              {openRouterTestResult && (
+                <Text
+                  style={[
+                    styles.keyTestFeedback,
+                    {
+                      color: openRouterTestResult.ok
+                        ? theme.accentText
+                        : theme.danger,
+                    },
+                  ]}
+                >
+                  {openRouterTestResult.message}
+                </Text>
+              )}
+            </View>
+
+            <View style={[styles.divider, { backgroundColor: theme.border }]} />
+
+            <View style={styles.cardRowVertical}>
+              <View>
+                <Text style={[styles.rowTitle, { color: theme.ink }]}>
+                  Custom OpenAI-Compatible Endpoint (Optional)
+                </Text>
+                <Text style={[styles.rowDesc, { color: theme.inkSecondary }]}>
+                  Connect Groq, Cerebras, Together, Moonshot direct, or a local
+                  Ollama/LM Studio server for custom agents.
+                </Text>
+              </View>
+              <TextInput
+                nativeID="settings-custom-url-input"
+                value={store.settings.customApiBaseUrl ?? ''}
+                onChangeText={(val) =>
+                  store.updateSettings({ customApiBaseUrl: val.trim() })
+                }
+                placeholder="https://api.groq.com/openai/v1"
+                placeholderTextColor={theme.inkMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={[
+                  styles.apiKeyInput,
+                  {
+                    color: theme.ink,
+                    backgroundColor: theme.surfaceSubtle,
+                    borderColor: theme.border,
+                  },
+                ]}
+              />
+              <TextInput
+                nativeID="settings-custom-key-input"
+                value={store.settings.customApiKey ?? ''}
+                onChangeText={(val) =>
+                  store.updateSettings({ customApiKey: val.trim() })
+                }
+                placeholder="Custom endpoint API key (optional)"
+                placeholderTextColor={theme.inkMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={[
+                  styles.apiKeyInput,
+                  {
+                    color: theme.ink,
+                    backgroundColor: theme.surfaceSubtle,
+                    borderColor: theme.border,
+                  },
+                ]}
+              />
             </View>
           </View>
         </View>

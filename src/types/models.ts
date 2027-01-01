@@ -203,6 +203,104 @@ export interface Transaction {
 
 export type NavPosition = 'auto' | 'right' | 'left' | 'bottom';
 
+export type AIProviderId = 'gemini' | 'openrouter' | 'custom';
+
+export interface ModelPreset {
+  id: string;
+  label: string;
+  provider: AIProviderId;
+  freeTier: boolean;
+  note: string;
+}
+
+export const MODEL_PRESETS: readonly ModelPreset[] = [
+  {
+    id: 'gemini-3.8-flash',
+    label: 'Gemini 3.8 Flash',
+    provider: 'gemini',
+    freeTier: true,
+    note: 'Google everyday flagship (free tier)',
+  },
+  {
+    id: 'gemini-3.5-flash-lite',
+    label: 'Gemini 3.5 Flash-Lite',
+    provider: 'gemini',
+    freeTier: true,
+    note: 'Fastest Google model',
+  },
+  {
+    id: 'gemini-helium',
+    label: 'Gemini Helium',
+    provider: 'gemini',
+    freeTier: true,
+    note: 'Gemini 4 free-tier model',
+  },
+  {
+    id: 'openrouter/free',
+    label: 'OpenRouter Auto-Free',
+    provider: 'openrouter',
+    freeTier: true,
+    note: 'Auto-picks an active $0 model',
+  },
+  {
+    id: 'z-ai/glm-5.3:free',
+    label: 'GLM 5.3 (Free)',
+    provider: 'openrouter',
+    freeTier: true,
+    note: '1M context · strong planning & coding',
+  },
+  {
+    id: 'nvidia/nemotron-3.5-super-vl:free',
+    label: 'Nemotron 3.5 Super (Free)',
+    provider: 'openrouter',
+    freeTier: true,
+    note: 'NVIDIA 1M context reasoning',
+  },
+  {
+    id: 'nvidia/nemotron-3.5-lightning:free',
+    label: 'Nemotron 3.5 Lightning (Free)',
+    provider: 'openrouter',
+    freeTier: true,
+    note: 'Ultra-fast NVIDIA free model',
+  },
+  {
+    id: 'prime-intellect/intellect-4:free',
+    label: 'Intellect-4 (Free)',
+    provider: 'openrouter',
+    freeTier: true,
+    note: 'Deep reasoning · 1M context',
+  },
+  {
+    id: 'moonshotai/kimi-k2.5',
+    label: 'Kimi K2.5',
+    provider: 'openrouter',
+    freeTier: false,
+    note: 'OpenRouter (retiring Jan 26, 2027)',
+  },
+  {
+    id: 'moonshotai/kimi-k3',
+    label: 'Kimi K3',
+    provider: 'openrouter',
+    freeTier: false,
+    note: 'Moonshot K2.5 successor · 1M context',
+  },
+] as const;
+
+export type AgentToolScope = 'finance' | 'shopping' | 'todos' | 'crm';
+
+export interface AgentProfile {
+  id: string;
+  name: string;
+  role: string;
+  provider: AIProviderId;
+  modelId: string;
+  systemPrompt: string;
+  trainingRules: string[];
+  scopes: AgentToolScope[];
+  enabled: boolean;
+  createdAt: string;
+}
+
 export interface AppSettings {
   theme: ThemePreference;
   defaultModule: 'shopping' | 'todos' | 'finance' | 'crm' | 'duo-split';
@@ -212,6 +310,9 @@ export interface AppSettings {
   currency: CurrencyCode;
   savingsTargetPercent: number;
   geminiApiKey: string;
+  openRouterApiKey: string;
+  customApiBaseUrl: string;
+  customApiKey: string;
 }
 
 export interface AppDataSnapshot {
@@ -222,5 +323,6 @@ export interface AppDataSnapshot {
   todos: TodoItem[];
   transactions: Transaction[];
   contacts: ArmyContact[];
+  agents: AgentProfile[];
   settings: AppSettings;
 }
