@@ -24,6 +24,8 @@ export interface AssistantMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  reasoning?: string;
+  imageUrl?: string;
   agentName?: string;
   modelLabel?: string;
   createdAt: string;
@@ -33,11 +35,17 @@ export interface AssistantMessage {
 export interface AgentRunResult {
   ok: boolean;
   text: string;
+  reasoning?: string;
   usedModel: string;
   elapsedMs: number;
   links?: AssistantActionLink[];
   actionsApplied: number;
 }
+
+export type StreamDeltaCallback = (update: {
+  content: string;
+  reasoning: string;
+}) => void;
 
 const GEMINI_FALLBACK_CHAIN = [
   'gemini-3.8-flash',
@@ -162,6 +170,13 @@ interface OpenAIChatResponse {
   choices?: Array<{
     message?: {
       content?: string | Array<{ type?: string; text?: string }>;
+      reasoning_content?: string | null;
+      reasoning?: string | null;
+    };
+    delta?: {
+      content?: string | null;
+      reasoning_content?: string | null;
+      reasoning?: string | null;
     };
   }>;
   error?: {
@@ -194,6 +209,12 @@ function extractOpenAIText(data: OpenAIChatResponse): string {
       .trim();
   }
   return '';
+}
+
+function extractOpenAIReasoning(data: OpenAIChatResponse): string {
+  const msg = data.choices?.[0]?.message;
+  const raw = msg?.reasoning_content ?? msg?.reasoning;
+  return typeof raw === 'string' ? raw.trim() : '';
 }
 
 export async function testGeminiConnection(
@@ -409,6 +430,62 @@ export async function testGroqConnection(
       ok: false,
       message: err instanceof Error ? err.message : 'Network error',
     };
+  }
+}
+
+export async function testNvidiaConnection(
+  apiKey: string,
+  baseUrl?: string,
+): Promise<{ ok: boolean; message: string }> {
+  const trimmed = apiKey.trim();
+  if (!trimmed) {
+    return { ok: false, message: 'Enter an NVIDIA NIM API key (nvapi-...) first.' };
+  }
+  const base = normalizeOmniRouteBase(
+    baseUrl?.trim() || 'https://integrate.api.nvidia.com/v1',
+  );
+  const endpoint = `${base}/chat/completions`;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${trimmed}`,
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'nvidia/nemotron-3.5-bolt-e4b',
+        messages: [{ role: 'user', content: 'Reply with OK.' }],
+        max_tokens: 32,
+        temperature: 1,
+        top_p: 0.95,
+        stream: false,
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as OpenAIChatResponse;
+    if (res.ok && (extractOpenAIText(data) || extractOpenAIReasoning(data))) {
+      return {
+        ok: true,
+        message: 'Connected (NVIDIA NIM · Nemotron 3.5 Bolt & Super VL ready)',
+      };
+    }
+    return {
+      ok: false,
+      message: data.error?.message
+        ? `HTTP ${res.status} — ${data.error.message}`
+        : `HTTP ${res.status}`,
+    };
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : 'Network error';
+    const isDirectNvidia = base.includes('integrate.api.nvidia.com');
+    if (isDirectNvidia && /failed to fetch|load failed|cors|network/i.test(rawMsg)) {
+      return {
+        ok: false,
+        message:
+          'Blocked by browser CORS on integrate.api.nvidia.com — deploy the free Cloudflare Worker in docs/nvidia-cors-worker.js and paste its URL above (or use OpenRouter nemotron-3.5-super-vl:free).',
+      };
+    }
+    return { ok: false, message: rawMsg };
   }
 }
 
@@ -632,13 +709,29 @@ function buildSystemInstruction(store: AppStore, agent?: AgentProfile | null): s
   return contextLines.join('\n');
 }
 
+interface ProviderCallResult {
+  ok: boolean;
+  rawText: string;
+  reasoning?: string;
+  usedModel: string;
+}
+
+function parseDataUrl(
+  url: string,
+): { mimeType: string; base64: string } | null {
+  const match = url.match(/^data:([^;]+);base64,(.+)$/);
+  if (!match) return null;
+  return { mimeType: match[1], base64: match[2] };
+}
+
 async function callGeminiModel(
   apiKey: string,
   preferredModel: string,
   systemInstruction: string,
   userPrompt: string,
   history: AssistantMessage[],
-): Promise<{ ok: boolean; rawText: string; usedModel: string }> {
+  imageUrl?: string,
+): Promise<ProviderCallResult> {
   const candidates = [
     preferredModel,
     ...GEMINI_FALLBACK_CHAIN.filter((m) => m !== preferredModel),
@@ -651,6 +744,23 @@ async function callGeminiModel(
       role: m.role === 'user' ? 'user' : 'model',
       parts: [{ text: m.text }],
     }));
+
+  const userParts: Array<
+    { text: string } | { inline_data: { mime_type: string; data: string } }
+  > = [{ text: userPrompt || 'Analyze this image.' }];
+
+  if (imageUrl) {
+    const parsed = parseDataUrl(imageUrl);
+    if (parsed) {
+      userParts.push({
+        inline_data: { mime_type: parsed.mimeType, data: parsed.base64 },
+      });
+    } else {
+      userParts[0] = {
+        text: `${userPrompt || 'Analyze this image.'}\nImage URL: ${imageUrl}`,
+      };
+    }
+  }
 
   let lastError = 'Could not reach Gemini API.';
 
@@ -665,10 +775,7 @@ async function callGeminiModel(
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             system_instruction: { parts: [{ text: systemInstruction }] },
-            contents: [
-              ...recentTurns,
-              { role: 'user', parts: [{ text: userPrompt }] },
-            ],
+            contents: [...recentTurns, { role: 'user', parts: userParts }],
           }),
         },
       );
@@ -696,6 +803,14 @@ async function callGeminiModel(
   return { ok: false, rawText: lastError, usedModel: preferredModel };
 }
 
+interface OpenAICallOptions {
+  extraHeaders?: Record<string, string>;
+  extraBody?: Record<string, unknown>;
+  imageUrl?: string;
+  stream?: boolean;
+  onStream?: StreamDeltaCallback;
+}
+
 async function callOpenAICompatible(
   endpointUrl: string,
   apiKey: string,
@@ -703,8 +818,10 @@ async function callOpenAICompatible(
   systemInstruction: string,
   userPrompt: string,
   history: AssistantMessage[],
-  extraHeaders?: Record<string, string>,
-): Promise<{ ok: boolean; rawText: string; usedModel: string }> {
+  options: OpenAICallOptions = {},
+): Promise<ProviderCallResult> {
+  const { extraHeaders, extraBody, imageUrl, stream = false, onStream } = options;
+
   const recentTurns = history
     .filter((m) => m.id !== 'welcome')
     .slice(-8)
@@ -713,11 +830,19 @@ async function callOpenAICompatible(
       content: m.text,
     }));
 
+  const userContent = imageUrl
+    ? [
+        { type: 'text', text: userPrompt || 'Analyze this image.' },
+        { type: 'image_url', image_url: { url: imageUrl } },
+      ]
+    : userPrompt;
+
   try {
     const res = await fetch(endpointUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        Accept: stream ? 'text/event-stream' : 'application/json',
         ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
         ...(extraHeaders ?? {}),
       },
@@ -726,28 +851,112 @@ async function callOpenAICompatible(
         messages: [
           { role: 'system', content: systemInstruction },
           ...recentTurns,
-          { role: 'user', content: userPrompt },
+          { role: 'user', content: userContent },
         ],
+        ...(extraBody ?? {}),
+        ...(stream ? { stream: true } : {}),
       }),
     });
-    const data = (await res.json().catch(() => ({}))) as OpenAIChatResponse;
-    if (res.ok) {
-      const rawText = extractOpenAIText(data);
-      if (rawText) {
-        return { ok: true, rawText, usedModel: modelId };
+
+    if (!res.ok) {
+      const errData = (await res.json().catch(() => ({}))) as OpenAIChatResponse;
+      return {
+        ok: false,
+        rawText: errData.error?.message
+          ? `${modelId} HTTP ${res.status}: ${errData.error.message}`
+          : `${modelId} HTTP ${res.status}`,
+        usedModel: modelId,
+      };
+    }
+
+    const contentType = res.headers.get('content-type') ?? '';
+    if (stream && res.body && contentType.includes('text/event-stream')) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let fullContent = '';
+      let fullReasoning = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+          try {
+            const parsed = JSON.parse(payload) as OpenAIChatResponse;
+            const delta = parsed.choices?.[0]?.delta;
+            if (!delta) continue;
+            const r = delta.reasoning_content ?? delta.reasoning;
+            if (typeof r === 'string' && r.length > 0) {
+              fullReasoning += r;
+            }
+            if (typeof delta.content === 'string' && delta.content.length > 0) {
+              fullContent += delta.content;
+            }
+            onStream?.({ content: fullContent, reasoning: fullReasoning });
+          } catch {
+            // Skip malformed SSE keepalive chunk
+          }
+        }
       }
+
+      const trimmedContent = fullContent.trim();
+      const trimmedReasoning = fullReasoning.trim();
+      if (trimmedContent || trimmedReasoning) {
+        return {
+          ok: true,
+          rawText: trimmedContent || trimmedReasoning,
+          reasoning: trimmedReasoning || undefined,
+          usedModel: modelId,
+        };
+      }
+      return {
+        ok: false,
+        rawText: `${modelId} returned an empty stream.`,
+        usedModel: modelId,
+      };
+    }
+
+    // Standard JSON response (non-streaming or non-SSE proxy)
+    const data = (await res.json().catch(() => ({}))) as OpenAIChatResponse;
+    const rawText = extractOpenAIText(data);
+    const reasoning = extractOpenAIReasoning(data);
+    if (rawText || reasoning) {
+      return {
+        ok: true,
+        rawText: rawText || reasoning,
+        reasoning: reasoning || undefined,
+        usedModel: modelId,
+      };
     }
     return {
       ok: false,
-      rawText: data.error?.message
-        ? `${modelId} HTTP ${res.status}: ${data.error.message}`
-        : `${modelId} HTTP ${res.status}`,
+      rawText: `${modelId} returned an empty response.`,
       usedModel: modelId,
     };
   } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : 'Network error';
+    if (
+      endpointUrl.includes('integrate.api.nvidia.com') &&
+      /failed to fetch|load failed|cors|network/i.test(rawMsg)
+    ) {
+      return {
+        ok: false,
+        rawText:
+          'Browser CORS blocked direct call to integrate.api.nvidia.com. Deploy docs/nvidia-cors-worker.js on free Cloudflare Workers and set its URL in Settings → NVIDIA NIM (or use OpenRouter nemotron-3.5-super-vl:free).',
+        usedModel: modelId,
+      };
+    }
     return {
       ok: false,
-      rawText: err instanceof Error ? err.message : 'Network error',
+      rawText: rawMsg,
       usedModel: modelId,
     };
   }
@@ -755,16 +964,25 @@ async function callOpenAICompatible(
 
 /**
  * Executes a single specialized agent (used for both 1-on-1 agent chat and parallel Crew Dispatch).
- * Supports OmniRoute Gateway, Gemini, Groq, OpenRouter, and Custom endpoints with automatic free-tier fallback.
+ * Supports NVIDIA NIM (Vision + Streaming + Thinking), OmniRoute Gateway, Gemini, Groq, OpenRouter, and Custom endpoints.
  */
 export async function runAgentMission(
   agent: AgentProfile,
   prompt: string,
   store: AppStore,
   history: AssistantMessage[] = [],
+  options: { imageUrl?: string; onStream?: StreamDeltaCallback } = {},
 ): Promise<AgentRunResult> {
   const started = Date.now();
   const systemInstruction = buildSystemInstruction(store, agent);
+  const { imageUrl, onStream } = options;
+
+  const nvidiaKey = store.settings.nvidiaApiKey?.trim() || '';
+  const nvidiaBase = normalizeOmniRouteBase(
+    store.settings.nvidiaBaseUrl?.trim() ||
+      'https://integrate.api.nvidia.com/v1',
+  );
+  const nvidiaEnableThinking = store.settings.nvidiaEnableThinking ?? true;
 
   const omniRouteBase = normalizeOmniRouteBase(
     store.settings.omniRouteBaseUrl ?? '',
@@ -779,7 +997,39 @@ export async function runAgentMission(
   const runProvider = async (
     provider: AgentProfile['provider'],
     modelId: string,
-  ): Promise<{ ok: boolean; rawText: string; usedModel: string } | null> => {
+  ): Promise<ProviderCallResult | null> => {
+    if (provider === 'nvidia') {
+      if (!nvidiaKey) return null;
+      const resolvedModel =
+        modelId ||
+        (imageUrl
+          ? 'nvidia/nemotron-3.5-super-vl-120b-a12b'
+          : 'nvidia/nemotron-3.5-bolt-e4b');
+      const isBolt = resolvedModel.includes('bolt');
+      return callOpenAICompatible(
+        `${nvidiaBase}/chat/completions`,
+        nvidiaKey,
+        resolvedModel,
+        systemInstruction,
+        prompt,
+        history,
+        {
+          imageUrl,
+          stream: true,
+          onStream,
+          extraBody: {
+            temperature: 1,
+            top_p: 0.95,
+            max_tokens: isBolt ? 4096 : 16384,
+            seed: 42,
+            parallel_tool_calls: true,
+            chat_template_kwargs: {
+              enable_thinking: nvidiaEnableThinking,
+            },
+          },
+        },
+      );
+    }
     if (provider === 'omniroute') {
       if (!omniRouteBase) return null;
       return callOpenAICompatible(
@@ -789,6 +1039,7 @@ export async function runAgentMission(
         systemInstruction,
         prompt,
         history,
+        { imageUrl, stream: Boolean(onStream), onStream },
       );
     }
     if (provider === 'gemini') {
@@ -799,6 +1050,7 @@ export async function runAgentMission(
         systemInstruction,
         prompt,
         history,
+        imageUrl,
       );
     }
     if (provider === 'groq') {
@@ -810,6 +1062,7 @@ export async function runAgentMission(
         systemInstruction,
         prompt,
         history,
+        { imageUrl, stream: Boolean(onStream), onStream },
       );
     }
     if (provider === 'openrouter') {
@@ -817,16 +1070,22 @@ export async function runAgentMission(
       return callOpenAICompatible(
         'https://openrouter.ai/api/v1/chat/completions',
         openRouterKey,
-        modelId || 'openrouter/free',
+        modelId ||
+          (imageUrl ? 'nvidia/nemotron-3.5-super-vl:free' : 'openrouter/free'),
         systemInstruction,
         prompt,
         history,
         {
-          'HTTP-Referer':
-            typeof window !== 'undefined'
-              ? window.location.origin
-              : 'https://lifeapp.github.io',
-          'X-Title': 'LifeApp',
+          imageUrl,
+          stream: Boolean(onStream),
+          onStream,
+          extraHeaders: {
+            'HTTP-Referer':
+              typeof window !== 'undefined'
+                ? window.location.origin
+                : 'https://lifeapp.github.io',
+            'X-Title': 'LifeApp',
+          },
         },
       );
     }
@@ -841,6 +1100,7 @@ export async function runAgentMission(
       systemInstruction,
       prompt,
       history,
+      { imageUrl, stream: Boolean(onStream), onStream },
     );
   };
 
@@ -849,18 +1109,26 @@ export async function runAgentMission(
   let fallbackNotice = '';
   const primaryMissing = result === null;
 
-  // 2. OmniRoute-style free-tier stacking fallback if primary isn't configured or hits rate limit/error
+  // 2. OmniRoute-style free-tier stacking fallback (vision-aware when an image is attached!)
   if (!result || !result.ok) {
     const primaryErr = result?.rawText;
     const fallbackOrder: Array<{
       provider: AgentProfile['provider'];
       modelId: string;
-    }> = [
-      { provider: 'omniroute', modelId: 'auto/cheap' },
-      { provider: 'gemini', modelId: 'gemini-3.8-flash' },
-      { provider: 'groq', modelId: 'openai/gpt-oss-120b' },
-      { provider: 'openrouter', modelId: 'openrouter/free' },
-    ];
+    }> = imageUrl
+      ? [
+          { provider: 'openrouter', modelId: 'nvidia/nemotron-3.5-super-vl:free' },
+          { provider: 'gemini', modelId: 'gemini-3.8-flash' },
+          { provider: 'omniroute', modelId: 'auto/smart' },
+          { provider: 'nvidia', modelId: 'nvidia/nemotron-3.5-super-vl-120b-a12b' },
+        ]
+      : [
+          { provider: 'omniroute', modelId: 'auto/cheap' },
+          { provider: 'gemini', modelId: 'gemini-3.8-flash' },
+          { provider: 'groq', modelId: 'openai/gpt-oss-120b' },
+          { provider: 'openrouter', modelId: 'openrouter/free' },
+          { provider: 'nvidia', modelId: 'nvidia/nemotron-3.5-bolt-e4b' },
+        ];
 
     for (const candidate of fallbackOrder) {
       if (candidate.provider === agent.provider) continue;
@@ -877,7 +1145,7 @@ export async function runAgentMission(
     if (!result) {
       return {
         ok: false,
-        text: `Configure ${agent.provider} (or connect OmniRoute, Gemini, Groq, or OpenRouter) in Settings to run ${agent.modelId}.`,
+        text: `Configure ${agent.provider} (or connect NVIDIA NIM, OmniRoute, Gemini, Groq, or OpenRouter) in Settings to run ${agent.modelId}.`,
         usedModel: agent.modelId,
         elapsedMs: Date.now() - started,
         actionsApplied: 0,
@@ -910,6 +1178,7 @@ export async function runAgentMission(
   return {
     ok: true,
     text: `${cleanText || 'Done.'}${fallbackNotice}`,
+    reasoning: result.reasoning,
     usedModel: result.usedModel,
     elapsedMs,
     links: links.length > 0 ? links : undefined,
@@ -922,8 +1191,10 @@ export async function runAssistantCommand(
   store: AppStore,
   history: AssistantMessage[] = [],
   activeAgent?: AgentProfile | null,
+  options: { imageUrl?: string; onStream?: StreamDeltaCallback } = {},
 ): Promise<{
   text: string;
+  reasoning?: string;
   agentName?: string;
   modelLabel?: string;
   links?: AssistantActionLink[];
@@ -931,15 +1202,74 @@ export async function runAssistantCommand(
 }> {
   const input = rawInput.trim();
   const lower = input.toLowerCase();
+  const { imageUrl, onStream } = options;
   const currency = store.settings.currency ?? 'ILS';
   const monthKey = getMonthKey(todayIso());
   const hasAnyKey = Boolean(
-    store.settings.omniRouteBaseUrl?.trim() ||
+    store.settings.nvidiaApiKey?.trim() ||
+      store.settings.omniRouteBaseUrl?.trim() ||
       store.settings.geminiApiKey?.trim() ||
       store.settings.groqApiKey?.trim() ||
       store.settings.openRouterApiKey?.trim() ||
       store.settings.customApiBaseUrl?.trim(),
   );
+
+  // If an image is attached, route directly to a vision-capable model!
+  if (imageUrl) {
+    if (!hasAnyKey) {
+      return {
+        text: 'Add a free Gemini, OpenRouter, or NVIDIA NIM key in Settings to analyze images and receipts.',
+        links: [{ label: 'Open Settings', action: 'navigate', target: 'settings' }],
+      };
+    }
+    const visionAgent: AgentProfile = activeAgent ?? {
+      id: 'default_vision',
+      name: 'Vision Scanner',
+      role: 'Multimodal Image Analyst',
+      provider: store.settings.nvidiaApiKey?.trim()
+        ? 'nvidia'
+        : store.settings.openRouterApiKey?.trim()
+          ? 'openrouter'
+          : store.settings.geminiApiKey?.trim()
+            ? 'gemini'
+            : store.settings.omniRouteBaseUrl?.trim()
+              ? 'omniroute'
+              : 'custom',
+      modelId: store.settings.nvidiaApiKey?.trim()
+        ? 'nvidia/nemotron-3.5-super-vl-120b-a12b'
+        : store.settings.openRouterApiKey?.trim()
+          ? 'nvidia/nemotron-3.5-super-vl:free'
+          : 'gemini-3.8-flash',
+      systemPrompt:
+        'You are a precise multimodal analyst inside LifeApp. Read text, signs, receipts, and lists clearly, and emit action tags when asked to log expenses or shopping items.',
+      trainingRules: [],
+      scopes: ['finance', 'shopping', 'todos', 'crm'],
+      enabled: true,
+      createdAt: '',
+    };
+
+    const run = await runAgentMission(
+      visionAgent,
+      input || 'Describe what is in this image and read any text clearly.',
+      store,
+      history,
+      { imageUrl, onStream },
+    );
+    if (run.ok) {
+      return {
+        text: run.text,
+        reasoning: run.reasoning,
+        agentName: visionAgent.name,
+        modelLabel: run.usedModel,
+        links: run.links,
+      };
+    }
+    return {
+      text: `Vision model error (${run.usedModel}):\n${run.text}`,
+      agentName: visionAgent.name,
+      links: [{ label: 'Open Settings', action: 'navigate', target: 'settings' }],
+    };
+  }
 
   // 1. Help
   if (/^(help|\?|what can you do|commands)$/.test(lower)) {
@@ -1184,21 +1514,25 @@ export async function runAssistantCommand(
   if (hasAnyKey) {
     const defaultProvider: AgentProfile['provider'] = store.settings.omniRouteBaseUrl?.trim()
       ? 'omniroute'
-      : store.settings.geminiApiKey?.trim()
-        ? 'gemini'
-        : store.settings.groqApiKey?.trim()
-          ? 'groq'
-          : store.settings.openRouterApiKey?.trim()
-            ? 'openrouter'
-            : 'custom';
+      : store.settings.nvidiaApiKey?.trim()
+        ? 'nvidia'
+        : store.settings.geminiApiKey?.trim()
+          ? 'gemini'
+          : store.settings.groqApiKey?.trim()
+            ? 'groq'
+            : store.settings.openRouterApiKey?.trim()
+              ? 'openrouter'
+              : 'custom';
     const defaultModel =
       defaultProvider === 'omniroute'
         ? 'auto/cheap'
-        : defaultProvider === 'gemini'
-          ? 'gemini-3.8-flash'
-          : defaultProvider === 'groq'
-            ? 'openai/gpt-oss-120b'
-            : 'openrouter/free';
+        : defaultProvider === 'nvidia'
+          ? 'nvidia/nemotron-3.5-bolt-e4b'
+          : defaultProvider === 'gemini'
+            ? 'gemini-3.8-flash'
+            : defaultProvider === 'groq'
+              ? 'openai/gpt-oss-120b'
+              : 'openrouter/free';
 
     const selectedAgent: AgentProfile = activeAgent ?? {
       id: 'default_assistant',
@@ -1214,10 +1548,13 @@ export async function runAssistantCommand(
       createdAt: '',
     };
 
-    const run = await runAgentMission(selectedAgent, input, store, history);
+    const run = await runAgentMission(selectedAgent, input, store, history, {
+      onStream,
+    });
     if (run.ok) {
       return {
         text: run.text,
+        reasoning: run.reasoning,
         agentName: selectedAgent.name,
         modelLabel: run.usedModel,
         links: run.links,

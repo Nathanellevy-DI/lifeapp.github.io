@@ -508,6 +508,22 @@ function createInitialState(): PersistedState {
         enabled: true,
         createdAt: now,
       },
+      {
+        id: 'agent_vision',
+        name: 'Vision Scanner',
+        role: 'Receipts, Photos & Signs (Nemotron VL)',
+        provider: 'nvidia',
+        modelId: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+        systemPrompt:
+          'You are a sharp multimodal vision analyst powered by NVIDIA Nemotron 3.5 Super VL. Read receipts, product labels, handwritten lists, and signs accurately, and log expenses or shopping items when asked.',
+        trainingRules: [
+          'When shown a receipt, extract store name, total amount, and category, then log the expense.',
+          'Describe exact text, colors, and numbers clearly without guessing.',
+        ],
+        scopes: ['finance', 'shopping', 'todos'],
+        enabled: true,
+        createdAt: now,
+      },
     ],
     settings: {
       theme: 'system',
@@ -517,6 +533,9 @@ function createInitialState(): PersistedState {
       showCheckedItems: true,
       currency: 'ILS',
       savingsTargetPercent: 20,
+      nvidiaApiKey: '',
+      nvidiaBaseUrl: 'https://integrate.api.nvidia.com/v1',
+      nvidiaEnableThinking: true,
       omniRouteBaseUrl: '',
       omniRouteApiKey: '',
       omniRouteSyncedModels: [],

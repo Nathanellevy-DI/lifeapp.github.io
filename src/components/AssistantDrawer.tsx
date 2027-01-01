@@ -11,7 +11,10 @@ import {
 import {
   Bot,
   Check,
+  ChevronDown,
+  ChevronRight,
   Cpu,
+  ImagePlus,
   MessageSquare,
   Pencil,
   Play,
@@ -40,6 +43,35 @@ import {
   type AssistantActionLink,
   type AssistantMessage,
 } from '../utils/assistantEngine';
+
+function compressImageFile(file: File, maxDim = 1280): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read image'));
+    reader.onload = () => {
+      const src = String(reader.result ?? '');
+      const img = new Image();
+      img.onerror = () => resolve(src);
+      img.onload = () => {
+        const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(src);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL('image/jpeg', 0.82));
+      };
+      img.src = src;
+    };
+    reader.readAsDataURL(file);
+  });
+}
 
 interface AssistantDrawerProps {
   open: boolean;
@@ -91,7 +123,15 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
   // --- Chat tab state ---
   const [selectedAgentId, setSelectedAgentId] = useState<string>('auto');
   const [input, setInput] = useState('');
+  const [pendingImage, setPendingImage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [streamingDraft, setStreamingDraft] = useState<{
+    content: string;
+    reasoning: string;
+  } | null>(null);
+  const [expandedReasoning, setExpandedReasoning] = useState<
+    Record<string, boolean>
+  >({});
   const [copiedFlag, setCopiedFlag] = useState(false);
   const [messages, setMessages] = useState<AssistantMessage[]>([
     {
@@ -99,7 +139,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
       role: 'assistant',
       createdAt: new Date().toISOString(),
       text:
-        'Ready. Chat with any specialist in your Crew, run instant shortcuts ("spent 45 on coffee", "buy milk x2"), or switch to Dispatch to run multiple agents in parallel.',
+        'Ready. Chat with any specialist in your Crew, snap/attach a receipt or photo for Nemotron Vision, run instant shortcuts ("spent 45 on coffee"), or Dispatch agents in parallel.',
     },
   ]);
 
@@ -126,6 +166,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
   const [dispatchResults, setDispatchResults] = useState<DispatchCardState[]>([]);
 
   const scrollRef = useRef<unknown>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeChatAgent = useMemo(
     () => store.agents.find((a) => a.id === selectedAgentId) ?? null,
@@ -140,6 +181,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
   if (!open) return null;
 
   const connectedProviders: string[] = [];
+  if (store.settings.nvidiaApiKey?.trim()) connectedProviders.push('NVIDIA');
   if (store.settings.omniRouteBaseUrl?.trim()) connectedProviders.push('OmniRoute');
   if (store.settings.geminiApiKey?.trim()) connectedProviders.push('Gemini');
   if (store.settings.groqApiKey?.trim()) connectedProviders.push('Groq');
@@ -147,19 +189,35 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
   if (store.settings.customApiBaseUrl?.trim()) connectedProviders.push('Custom');
 
   // --- Chat Handlers ---
+  const handlePickImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const dataUrl = await compressImageFile(file);
+      setPendingImage(dataUrl);
+    } catch {
+      // Ignore unreadable image
+    }
+  };
+
   const sendPrompt = async (promptText: string) => {
     const trimmed = promptText.trim();
-    if (!trimmed || busy) return;
+    const attachedImage = pendingImage;
+    if ((!trimmed && !attachedImage) || busy) return;
 
     const userMsg: AssistantMessage = {
       id: `u_${Date.now()}`,
       role: 'user',
-      text: trimmed,
+      text: trimmed || 'Analyze this image.',
+      imageUrl: attachedImage ?? undefined,
       createdAt: new Date().toISOString(),
     };
     setMessages((prev) => [...prev, userMsg]);
     setInput('');
+    setPendingImage(null);
     setBusy(true);
+    setStreamingDraft(null);
 
     try {
       const result = await runAssistantCommand(
@@ -167,11 +225,16 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
         store,
         messages,
         activeChatAgent,
+        {
+          imageUrl: attachedImage ?? undefined,
+          onStream: (chunk) => setStreamingDraft(chunk),
+        },
       );
       const replyMsg: AssistantMessage = {
         id: `a_${Date.now() + 1}`,
         role: 'assistant',
         text: result.text,
+        reasoning: result.reasoning,
         agentName: result.agentName,
         modelLabel: result.modelLabel,
         links: result.links,
@@ -179,6 +242,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
       };
       setMessages((prev) => [...prev, replyMsg]);
     } finally {
+      setStreamingDraft(null);
       setBusy(false);
     }
   };
@@ -234,21 +298,25 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
     setCreatingAgent(true);
     setDraftName('');
     setDraftRole('');
-    const nextProvider: AIProviderId = store.settings.omniRouteBaseUrl?.trim()
-      ? 'omniroute'
-      : store.settings.groqApiKey?.trim()
-        ? 'groq'
-        : store.settings.openRouterApiKey?.trim()
-          ? 'openrouter'
-          : 'gemini';
+    const nextProvider: AIProviderId = store.settings.nvidiaApiKey?.trim()
+      ? 'nvidia'
+      : store.settings.omniRouteBaseUrl?.trim()
+        ? 'omniroute'
+        : store.settings.groqApiKey?.trim()
+          ? 'groq'
+          : store.settings.openRouterApiKey?.trim()
+            ? 'openrouter'
+            : 'gemini';
     const nextModel =
-      nextProvider === 'omniroute'
-        ? 'auto/cheap'
-        : nextProvider === 'groq'
-          ? 'openai/gpt-oss-120b'
-          : nextProvider === 'openrouter'
-            ? 'google/gemma-4-31b-it:free'
-            : 'gemini-3.8-flash';
+      nextProvider === 'nvidia'
+        ? 'nvidia/nemotron-3.5-super-vl-120b-a12b'
+        : nextProvider === 'omniroute'
+          ? 'auto/cheap'
+          : nextProvider === 'groq'
+            ? 'openai/gpt-oss-120b'
+            : nextProvider === 'openrouter'
+              ? 'nvidia/nemotron-3.5-super-vl:free'
+              : 'gemini-3.8-flash';
     setDraftProvider(nextProvider);
     setDraftModelId(nextModel);
     setDraftPrompt(
@@ -444,6 +512,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
           <View style={styles.chipWrapRow}>
             {(
               [
+                { id: 'nvidia', label: 'NVIDIA NIM' },
                 { id: 'omniroute', label: 'OmniRoute' },
                 { id: 'gemini', label: 'Gemini' },
                 { id: 'groq', label: 'Groq' },
@@ -926,6 +995,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
             >
               {messages.map((msg) => {
                 const isUser = msg.role === 'user';
+                const reasoningOpen = !!expandedReasoning[msg.id];
                 return (
                   <View
                     key={msg.id}
@@ -966,6 +1036,75 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
                               ]}
                             >
                               {msg.modelLabel}
+                            </Text>
+                          )}
+                        </View>
+                      )}
+
+                      {!!msg.imageUrl && (
+                        <img
+                          src={msg.imageUrl}
+                          alt="Attached"
+                          style={{
+                            maxWidth: '100%',
+                            maxHeight: 168,
+                            borderRadius: 8,
+                            objectFit: 'cover',
+                            display: 'block',
+                          }}
+                        />
+                      )}
+
+                      {!isUser && !!msg.reasoning && (
+                        <View
+                          style={[
+                            styles.reasoningBox,
+                            {
+                              backgroundColor: theme.surfaceSubtle,
+                              borderColor: theme.border,
+                            },
+                          ]}
+                        >
+                          <Pressable
+                            onPress={() =>
+                              setExpandedReasoning((prev) => ({
+                                ...prev,
+                                [msg.id]: !prev[msg.id],
+                              }))
+                            }
+                            style={styles.reasoningToggleRow}
+                          >
+                            {reasoningOpen ? (
+                              <ChevronDown
+                                size={12}
+                                color={theme.inkMuted}
+                                strokeWidth={2.2}
+                              />
+                            ) : (
+                              <ChevronRight
+                                size={12}
+                                color={theme.inkMuted}
+                                strokeWidth={2.2}
+                              />
+                            )}
+                            <Text
+                              style={[
+                                styles.reasoningLabel,
+                                { color: theme.inkSecondary },
+                              ]}
+                            >
+                              Thinking ({msg.reasoning.length} chars)
+                            </Text>
+                          </Pressable>
+                          {reasoningOpen && (
+                            <Text
+                              dir="auto"
+                              style={[
+                                styles.reasoningBody,
+                                { color: theme.inkMuted },
+                              ]}
+                            >
+                              {msg.reasoning}
                             </Text>
                           )}
                         </View>
@@ -1033,17 +1172,103 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
                       },
                     ]}
                   >
-                    <Text
-                      style={[styles.thinkingText, { color: theme.inkMuted }]}
-                    >
-                      {activeChatAgent
-                        ? `${activeChatAgent.name} (${activeChatAgent.modelId})...`
-                        : 'Thinking...'}
-                    </Text>
+                    {streamingDraft?.reasoning ? (
+                      <View
+                        style={[
+                          styles.reasoningBox,
+                          {
+                            backgroundColor: theme.surfaceSubtle,
+                            borderColor: theme.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.reasoningLabel,
+                            { color: theme.accentText },
+                          ]}
+                        >
+                          Thinking...
+                        </Text>
+                        <Text
+                          numberOfLines={4}
+                          dir="auto"
+                          style={[
+                            styles.reasoningBody,
+                            { color: theme.inkMuted },
+                          ]}
+                        >
+                          {streamingDraft.reasoning}
+                        </Text>
+                      </View>
+                    ) : null}
+                    {streamingDraft?.content ? (
+                      <Text
+                        dir="auto"
+                        style={[styles.bubbleText, { color: theme.ink }]}
+                      >
+                        {streamingDraft.content}
+                      </Text>
+                    ) : (
+                      <Text
+                        style={[styles.thinkingText, { color: theme.inkMuted }]}
+                      >
+                        {activeChatAgent
+                          ? `${activeChatAgent.name} (${activeChatAgent.modelId})...`
+                          : 'Thinking...'}
+                      </Text>
+                    )}
                   </View>
                 </View>
               )}
             </ScrollView>
+
+            {/* Staged Image Preview */}
+            {pendingImage && (
+              <View
+                style={[
+                  styles.imagePreviewBar,
+                  {
+                    backgroundColor: theme.surface,
+                    borderTopColor: theme.border,
+                  },
+                ]}
+              >
+                <img
+                  src={pendingImage}
+                  alt="Preview"
+                  style={{
+                    width: 46,
+                    height: 46,
+                    borderRadius: 6,
+                    objectFit: 'cover',
+                  }}
+                />
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text
+                    style={[styles.imagePreviewTitle, { color: theme.ink }]}
+                  >
+                    Image attached
+                  </Text>
+                  <Text
+                    style={[styles.imagePreviewSub, { color: theme.inkMuted }]}
+                  >
+                    Ready for Nemotron VL / Gemini Vision
+                  </Text>
+                </View>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Remove attached image"
+                  onPress={() => setPendingImage(null)}
+                  style={[
+                    styles.closeBtn,
+                    { backgroundColor: theme.surfaceSubtle },
+                  ]}
+                >
+                  <X size={14} color={theme.inkSecondary} strokeWidth={2} />
+                </Pressable>
+              </View>
+            )}
 
             {/* Chat Composer */}
             <View
@@ -1055,15 +1280,46 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
                 },
               ]}
             >
+              <input
+                ref={imageInputRef}
+                type="file"
+                accept="image/*"
+                onChange={(e) => void handlePickImage(e)}
+                style={{ display: 'none' }}
+              />
+              <Pressable
+                nativeID="assistant-image-btn"
+                accessibilityRole="button"
+                accessibilityLabel="Attach photo or receipt"
+                onPress={() => imageInputRef.current?.click()}
+                style={({ pressed }) => [
+                  styles.attachBtn,
+                  {
+                    backgroundColor: pendingImage
+                      ? theme.accentSoft
+                      : theme.surfaceSubtle,
+                    borderColor: pendingImage ? theme.accent : theme.border,
+                    opacity: pressed ? 0.78 : 1,
+                  },
+                ]}
+              >
+                <ImagePlus
+                  size={17}
+                  color={pendingImage ? theme.accentText : theme.inkSecondary}
+                  strokeWidth={2}
+                />
+              </Pressable>
               <TextInput
                 nativeID="assistant-chat-input"
                 value={input}
                 onChangeText={setInput}
                 onSubmitEditing={() => void sendPrompt(input)}
                 placeholder={
-                  activeChatAgent
-                    ? `Message ${activeChatAgent.name}...`
-                    : 'Spent 45 coffee, buy milk, or ask anything...'
+                  pendingImage
+                    ? 'Ask about this image (or tap send)...'
+                    : activeChatAgent
+                      ? `Message ${activeChatAgent.name}...`
+                      : 'Spent 45 coffee, attach a photo, or ask...'
                 }
                 placeholderTextColor={theme.inkMuted}
                 returnKeyType="send"
@@ -1085,16 +1341,21 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
                 style={({ pressed }) => [
                   styles.sendBtn,
                   {
-                    backgroundColor: input.trim()
-                      ? theme.accent
-                      : theme.surfaceSubtle,
+                    backgroundColor:
+                      input.trim() || pendingImage
+                        ? theme.accent
+                        : theme.surfaceSubtle,
                     opacity: pressed ? 0.8 : 1,
                   },
                 ]}
               >
                 <Send
                   size={16}
-                  color={input.trim() ? theme.accentInk : theme.inkMuted}
+                  color={
+                    input.trim() || pendingImage
+                      ? theme.accentInk
+                      : theme.inkMuted
+                  }
                   strokeWidth={2}
                 />
               </Pressable>
@@ -1144,6 +1405,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
               <View style={styles.crewList}>
                 {store.agents.map((agent) => {
                   const isFree =
+                    agent.provider === 'nvidia' ||
                     agent.provider === 'omniroute' ||
                     agent.provider === 'gemini' ||
                     agent.provider === 'groq' ||
@@ -2140,5 +2402,56 @@ const styles = StyleSheet.create({
     fontFamily: FONT_MONO,
     fontSize: 10.5,
     fontWeight: '700',
+  },
+  reasoningBox: {
+    borderWidth: 1,
+    borderRadius: RADII.xs,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    gap: 4,
+  },
+  reasoningToggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    cursor: 'pointer',
+  },
+  reasoningLabel: {
+    fontFamily: FONT_MONO,
+    fontSize: 10.5,
+    fontWeight: '600',
+  },
+  reasoningBody: {
+    fontFamily: FONT_MONO,
+    fontSize: 11,
+    lineHeight: 16,
+  },
+  imagePreviewBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderTopWidth: 1,
+    flexShrink: 0,
+  },
+  imagePreviewTitle: {
+    fontFamily: FONT_SANS,
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  imagePreviewSub: {
+    fontFamily: FONT_SANS,
+    fontSize: 11,
+  },
+  attachBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: RADII.sm,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    cursor: 'pointer',
+    flexShrink: 0,
   },
 });

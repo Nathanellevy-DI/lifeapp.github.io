@@ -29,6 +29,7 @@ import {
 import {
   testGeminiConnection,
   testGroqConnection,
+  testNvidiaConnection,
   testOmniRouteConnection,
   testOpenRouterConnection,
 } from '../../utils/assistantEngine';
@@ -45,6 +46,11 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
   const { theme, preference, setPreference } = useTheme();
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [testingNvidia, setTestingNvidia] = useState(false);
+  const [nvidiaTestResult, setNvidiaTestResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
   const [testingOmniRoute, setTestingOmniRoute] = useState(false);
   const [omniRouteTestResult, setOmniRouteTestResult] = useState<{
     ok: boolean;
@@ -528,6 +534,165 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
                   );
                 })}
               </View>
+            </View>
+
+            <View style={[styles.divider, { backgroundColor: theme.border }]} />
+
+            {/* NVIDIA NIM (Nemotron 3.5 Super VL + Bolt E4B) */}
+            <View style={styles.cardRowVertical}>
+              <View>
+                <Text style={[styles.rowTitle, { color: theme.ink }]}>
+                  NVIDIA NIM (Nemotron 3.5 Super VL Vision + Bolt E4B)
+                </Text>
+                <Text style={[styles.rowDesc, { color: theme.inkSecondary }]}>
+                  Free developer key at build.nvidia.com. Note: NVIDIA’s direct
+                  API blocks Safari CORS — paste your free Cloudflare Worker
+                  proxy URL (docs/nvidia-cors-worker.js) below, or route via
+                  OpenRouter’s nemotron-3.5-super-vl:free.
+                </Text>
+              </View>
+              <View style={styles.apiKeyRow}>
+                <TextInput
+                  nativeID="settings-nvidia-key-input"
+                  value={store.settings.nvidiaApiKey ?? ''}
+                  onChangeText={(val) => {
+                    store.updateSettings({ nvidiaApiKey: val.trim() });
+                    setNvidiaTestResult(null);
+                  }}
+                  placeholder="nvapi-... (NVIDIA_API_KEY)"
+                  placeholderTextColor={theme.inkMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={[
+                    styles.apiKeyInput,
+                    {
+                      flex: 1,
+                      color: theme.ink,
+                      backgroundColor: theme.surfaceSubtle,
+                      borderColor: theme.border,
+                    },
+                  ]}
+                />
+                <Pressable
+                  nativeID="settings-test-nvidia-btn"
+                  accessibilityRole="button"
+                  disabled={testingNvidia}
+                  onPress={async () => {
+                    setTestingNvidia(true);
+                    setNvidiaTestResult(null);
+                    const res = await testNvidiaConnection(
+                      store.settings.nvidiaApiKey ?? '',
+                      store.settings.nvidiaBaseUrl ?? '',
+                    );
+                    setNvidiaTestResult({ ok: res.ok, message: res.message });
+                    setTestingNvidia(false);
+                  }}
+                  style={({ pressed }) => [
+                    styles.testKeyBtn,
+                    {
+                      backgroundColor: theme.accent,
+                      opacity: pressed || testingNvidia ? 0.7 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.testKeyBtnText, { color: theme.accentInk }]}>
+                    {testingNvidia ? 'Testing...' : 'Test Key'}
+                  </Text>
+                </Pressable>
+              </View>
+              <TextInput
+                nativeID="settings-nvidia-url-input"
+                value={
+                  store.settings.nvidiaBaseUrl ??
+                  'https://integrate.api.nvidia.com/v1'
+                }
+                onChangeText={(val) => {
+                  store.updateSettings({ nvidiaBaseUrl: val.trim() });
+                  setNvidiaTestResult(null);
+                }}
+                placeholder="https://integrate.api.nvidia.com/v1 (or Worker proxy URL)"
+                placeholderTextColor={theme.inkMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={[
+                  styles.apiKeyInput,
+                  {
+                    color: theme.ink,
+                    backgroundColor: theme.surfaceSubtle,
+                    borderColor: theme.border,
+                  },
+                ]}
+              />
+              <Pressable
+                nativeID="settings-nvidia-thinking-toggle"
+                onPress={() =>
+                  store.updateSettings({
+                    nvidiaEnableThinking: !(
+                      store.settings.nvidiaEnableThinking ?? true
+                    ),
+                  })
+                }
+                style={[styles.cardRow, { padding: 0, paddingTop: 2 }]}
+              >
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.rowTitle, { color: theme.ink }]}>
+                    Enable Thinking Mode
+                  </Text>
+                  <Text style={[styles.rowDesc, { color: theme.inkSecondary }]}>
+                    Sends chat_template_kwargs.enable_thinking &amp; shows
+                    collapsible reasoning_content
+                  </Text>
+                </View>
+                <View
+                  style={[
+                    styles.switchTrack,
+                    {
+                      backgroundColor:
+                        (store.settings.nvidiaEnableThinking ?? true)
+                          ? theme.accent
+                          : theme.surfaceSubtle,
+                      borderColor:
+                        (store.settings.nvidiaEnableThinking ?? true)
+                          ? theme.accent
+                          : theme.borderStrong,
+                    },
+                  ]}
+                >
+                  <View
+                    style={[
+                      styles.switchThumb,
+                      {
+                        backgroundColor:
+                          (store.settings.nvidiaEnableThinking ?? true)
+                            ? '#FFFFFF'
+                            : theme.inkMuted,
+                        transform: [
+                          {
+                            translateX:
+                              (store.settings.nvidiaEnableThinking ?? true)
+                                ? 16
+                                : 0,
+                          },
+                        ],
+                      },
+                    ]}
+                  />
+                </View>
+              </Pressable>
+              {nvidiaTestResult && (
+                <Text
+                  style={[
+                    styles.keyTestFeedback,
+                    {
+                      color: nvidiaTestResult.ok
+                        ? theme.accentText
+                        : theme.danger,
+                    },
+                  ]}
+                >
+                  {nvidiaTestResult.message}
+                </Text>
+              )}
             </View>
 
             <View style={[styles.divider, { backgroundColor: theme.border }]} />

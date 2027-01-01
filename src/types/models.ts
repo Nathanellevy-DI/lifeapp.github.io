@@ -204,6 +204,7 @@ export interface Transaction {
 export type NavPosition = 'auto' | 'right' | 'left' | 'bottom';
 
 export type AIProviderId =
+  | 'nvidia'
   | 'omniroute'
   | 'gemini'
   | 'groq'
@@ -215,16 +216,85 @@ export interface ModelPreset {
   label: string;
   provider: AIProviderId;
   freeTier: boolean;
+  supportsVision?: boolean;
+  supportsThinking?: boolean;
   note: string;
 }
 
 export const MODEL_PRESETS: readonly ModelPreset[] = [
+  // NVIDIA NIM (build.nvidia.com — Vision + Thinking + Free Developer Tier)
+  {
+    id: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+    label: 'Nemotron 3.5 Super VL 120B',
+    provider: 'nvidia',
+    freeTier: true,
+    supportsVision: true,
+    supportsThinking: true,
+    note: '120B MoE Vision + Thinking · 1M context',
+  },
+  {
+    id: 'nvidia/nemotron-3.5-bolt-e4b',
+    label: 'Nemotron 3.5 Bolt E4B',
+    provider: 'nvidia',
+    freeTier: true,
+    supportsThinking: true,
+    note: 'Ultra-fast edge thinking model on NVIDIA NIM',
+  },
+  {
+    id: 'nvidia/nemotron-3-ultra-550b-a55b',
+    label: 'Nemotron 3 Ultra 550B',
+    provider: 'nvidia',
+    freeTier: true,
+    supportsThinking: true,
+    note: '550B flagship reasoning on NVIDIA NIM',
+  },
+  {
+    id: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    label: 'Nemotron 3.5 Lightning 30B',
+    provider: 'nvidia',
+    freeTier: true,
+    supportsThinking: true,
+    note: 'Ultra-fast NVIDIA MoE model',
+  },
+  {
+    id: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+    label: 'Nemotron 3 Nano Omni',
+    provider: 'nvidia',
+    freeTier: true,
+    supportsVision: true,
+    supportsThinking: true,
+    note: 'Compact multimodal reasoning',
+  },
+  {
+    id: 'moonshotai/kimi-k3.1-pro',
+    label: 'Kimi K3.1 Pro (NIM Free)',
+    provider: 'nvidia',
+    freeTier: true,
+    supportsThinking: true,
+    note: 'Moonshot Kimi K3.1 Pro on NVIDIA NIM',
+  },
+  {
+    id: 'poolside/laguna-xs-2.1',
+    label: 'Laguna XS 2.1 (NIM)',
+    provider: 'nvidia',
+    freeTier: true,
+    note: 'Poolside Laguna on NVIDIA NIM',
+  },
+  {
+    id: 'stepfun-ai/step-5-preview',
+    label: 'Step 5 Preview (NIM)',
+    provider: 'nvidia',
+    freeTier: true,
+    note: 'StepFun Step 5 on NVIDIA NIM',
+  },
+
   // OmniRoute Gateway Auto-Combos (cheaper-inference/OmniRoute)
   {
     id: 'auto',
     label: 'OmniRoute Auto',
     provider: 'omniroute',
     freeTier: true,
+    supportsVision: true,
     note: 'Balanced smart routing across all connected providers',
   },
   {
@@ -239,6 +309,7 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'OmniRoute Smart',
     provider: 'omniroute',
     freeTier: true,
+    supportsVision: true,
     note: 'Quality-first routing across your OmniRoute stack',
   },
   {
@@ -263,19 +334,21 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     note: 'Picks provider with most remaining quota',
   },
 
-  // Google Gemini (Free Tier — audited in OmniRoute)
+  // Google Gemini (Free Tier — Vision + Thinking)
   {
     id: 'gemini-3.8-flash',
     label: 'Gemini 3.8 Flash',
     provider: 'gemini',
     freeTier: true,
-    note: 'Google everyday flagship (free tier)',
+    supportsVision: true,
+    note: 'Google everyday flagship (vision + free tier)',
   },
   {
     id: 'gemini-3.6-flash',
     label: 'Gemini 3.6 Flash',
     provider: 'gemini',
     freeTier: true,
+    supportsVision: true,
     note: 'Google Flash free tier',
   },
   {
@@ -283,6 +356,7 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'Gemini 3.5 Flash-Lite',
     provider: 'gemini',
     freeTier: true,
+    supportsVision: true,
     note: 'Fastest Google free model',
   },
   {
@@ -297,6 +371,7 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'Gemini Helium',
     provider: 'gemini',
     freeTier: true,
+    supportsVision: true,
     note: 'Gemini 4 free-tier model',
   },
 
@@ -323,7 +398,7 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     note: 'Instant lightweight model on Groq',
   },
 
-  // OpenRouter (Audited Live :free Models from OmniRoute + Kimi)
+  // OpenRouter (Audited Live :free Models from OmniRoute + Kimi, browser CORS-ready)
   {
     id: 'openrouter/free',
     label: 'OpenRouter Auto-Free',
@@ -332,10 +407,20 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     note: 'Auto-picks an active $0 model',
   },
   {
+    id: 'nvidia/nemotron-3.5-super-vl:free',
+    label: 'Nemotron 3.5 Super VL (Free)',
+    provider: 'openrouter',
+    freeTier: true,
+    supportsVision: true,
+    supportsThinking: true,
+    note: 'Same 120B Vision + Thinking model · CORS-ready',
+  },
+  {
     id: 'google/gemma-4-31b-it:free',
     label: 'Gemma 4 31B (Free)',
     provider: 'openrouter',
     freeTier: true,
+    supportsVision: true,
     note: 'Strong everyday open model (OmniRoute audited)',
   },
   {
@@ -350,14 +435,8 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'Nemotron 3 Ultra 550B (Free)',
     provider: 'openrouter',
     freeTier: true,
+    supportsThinking: true,
     note: 'Flagship 550B MoE reasoning (free)',
-  },
-  {
-    id: 'nvidia/nemotron-3.5-super-vl:free',
-    label: 'Nemotron 3.5 Super VL (Free)',
-    provider: 'openrouter',
-    freeTier: true,
-    note: 'NVIDIA 120B multimodal reasoning (free)',
   },
   {
     id: 'nvidia/nemotron-3.5-lightning:free',
@@ -371,6 +450,8 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'Nemotron 3 Nano Omni (Free)',
     provider: 'openrouter',
     freeTier: true,
+    supportsVision: true,
+    supportsThinking: true,
     note: 'Compact fast reasoning (free)',
   },
   {
@@ -399,6 +480,7 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'Kimi K2.5',
     provider: 'openrouter',
     freeTier: false,
+    supportsVision: true,
     note: 'OpenRouter (retiring Jan 26, 2027)',
   },
   {
@@ -406,38 +488,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'Kimi K3',
     provider: 'openrouter',
     freeTier: false,
+    supportsVision: true,
     note: 'Moonshot K2.5 successor · 1M context',
   },
 
-  // Custom OpenAI-Compatible (NVIDIA NIM, SambaNova, Cerebras, Kilo Gateway)
-  {
-    id: 'moonshotai/kimi-k3.1-pro',
-    label: 'Kimi K3.1 Pro (NVIDIA NIM)',
-    provider: 'custom',
-    freeTier: true,
-    note: 'Free on NVIDIA NIM (or via OmniRoute)',
-  },
-  {
-    id: 'nvidia/nemotron-3-ultra-550b-a55b',
-    label: 'Nemotron 3 Ultra (NVIDIA NIM)',
-    provider: 'custom',
-    freeTier: true,
-    note: '550B MoE on NVIDIA NIM / OmniRoute',
-  },
-  {
-    id: 'poolside/laguna-xs-2.1',
-    label: 'Laguna XS 2.1 (NVIDIA NIM)',
-    provider: 'custom',
-    freeTier: true,
-    note: 'Free on NVIDIA NIM / Opper',
-  },
-  {
-    id: 'stepfun-ai/step-5-preview',
-    label: 'Step 5 Preview (NVIDIA NIM)',
-    provider: 'custom',
-    freeTier: true,
-    note: 'Free on NVIDIA NIM / OmniRoute',
-  },
+  // Custom OpenAI-Compatible (SambaNova, Cerebras, Kilo Gateway, Ollama)
   {
     id: 'gpt-oss-120b',
     label: 'GPT-OSS 120B (SambaNova/Cerebras)',
@@ -477,6 +532,9 @@ export interface AppSettings {
   showCheckedItems: boolean;
   currency: CurrencyCode;
   savingsTargetPercent: number;
+  nvidiaApiKey: string;
+  nvidiaBaseUrl: string;
+  nvidiaEnableThinking: boolean;
   omniRouteBaseUrl: string;
   omniRouteApiKey: string;
   omniRouteSyncedModels: string[];
