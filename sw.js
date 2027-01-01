@@ -1,4 +1,4 @@
-const CACHE_NAME = 'lifeapp-duo-v6';
+const CACHE_NAME = 'lifeapp-duo-v7';
 const PRECACHE_URLS = ['./', './index.html', './manifest.webmanifest', './icon.svg'];
 
 self.addEventListener('install', (event) => {
