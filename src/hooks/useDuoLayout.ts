@@ -159,40 +159,32 @@ export function useDuoLayout(navPreference: NavPosition = 'auto'): DuoLayoutStat
     const hasVerticalSegments =
       hasTwoSegments && Math.abs(segments[0].top - segments[1].top) > 20;
 
-    // Resolve navigation rail edge (iPhone Duo native behavior defaults to right side rail,
-    // or mirrors to left automatically if iOS Split View places system safe-area on the left)
+    const isWideLandscape = width >= 720 && width >= height * 0.95;
+    const isInnerPortrait = width >= 560 && height > width;
+    const isOuterDuoLandscape = width >= 540 && width > height;
+    const isTabletopPose =
+      hasVerticalSegments || (isFoldedPosture && height > width && width >= 540);
+    const shouldAutoUseSideRail =
+      isTabletopPose ||
+      hasHorizontalSegments ||
+      isWideLandscape ||
+      isInnerPortrait ||
+      isOuterDuoLandscape;
+
     let railEdge: 'right' | 'left' | 'bottom';
     if (navPreference === 'right' || navPreference === 'left' || navPreference === 'bottom') {
       railEdge = navPreference;
     } else {
-      // Auto mode: follow iPhone Duo native vertical control bar on BOTH outer and inner displays
-      if (safeArea.left > 24 && safeArea.left > safeArea.right) {
-        railEdge = 'left';
-      } else {
-        railEdge = 'right';
-      }
+      // Original Auto behavior: bottom tab bar on closed 5.4" outer screen, left side rail when unfolded
+      railEdge = shouldAutoUseSideRail ? 'left' : 'bottom';
     }
 
     const useSideRail = railEdge !== 'bottom';
-    const activeEdgeInset =
-      railEdge === 'right'
-        ? safeArea.right
-        : railEdge === 'left'
-          ? safeArea.left
-          : 0;
-
-    // If iOS 27 reserves a right/left control band (>= 30px), fit our rail directly inside it
-    // so zero extra pixels are wasted and the outer screen stays maximally wide!
-    const railWidth = useSideRail
-      ? Math.max(DEFAULT_RAIL_WIDTH, Math.round(activeEdgeInset))
-      : 0;
-
-    // When sitting inside iPhone Duo's system status band, clear the top-corner camera + clock/5G stack
-    const railTopClearance =
-      useSideRail && activeEdgeInset >= 30 ? 124 : Math.max(10, Math.round(safeArea.top));
+    const railWidth = useSideRail ? DEFAULT_RAIL_WIDTH : 0;
+    const railTopClearance = 12;
 
     // Tabletop pose: vertically folded into top + bottom halves
-    if (hasVerticalSegments || (isFoldedPosture && height > width && width >= 540)) {
+    if (isTabletopPose) {
       const topHeight = hasVerticalSegments
         ? Math.round(segments[0].height)
         : Math.round(height * 0.5);
@@ -218,7 +210,6 @@ export function useDuoLayout(navPreference: NavPosition = 'auto'): DuoLayoutStat
     }
 
     // Dual-pane landscape / Book mode (Inner 7.6" unfolded ~890x626 or desktop/tablet)
-    const isWideLandscape = width >= 720 && width >= height * 0.95;
     if (hasHorizontalSegments || isWideLandscape) {
       let foldX = Math.round(width / 2);
       let nativeHingeGap = 0;
@@ -276,7 +267,7 @@ export function useDuoLayout(navPreference: NavPosition = 'auto'): DuoLayoutStat
     }
 
     // Inner display rotated to portrait (~626x890)
-    if (width >= 560 && height > width) {
+    if (isInnerPortrait) {
       return {
         width,
         height,

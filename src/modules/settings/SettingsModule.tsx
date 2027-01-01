@@ -208,8 +208,8 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
                   Navigation Bar Position
                 </Text>
                 <Text style={[styles.rowDesc, { color: theme.inkSecondary }]}>
-                  Auto places the vertical rail inside iPhone Duo’s right control
-                  band (or left in Split View) for full outer-screen height
+                  Auto uses the bottom tab bar when folded and the left vertical
+                  rail when unfolded
                 </Text>
               </View>
               <View style={styles.segmentedRow}>
