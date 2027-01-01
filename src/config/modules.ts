@@ -30,6 +30,12 @@ export const APP_MODULES: readonly AppModuleDefinition[] = [
     description: 'Daily tasks, deadlines, and priority checklist',
   },
   {
+    id: 'finance',
+    label: 'Money & Expenses',
+    shortLabel: 'Money',
+    description: 'Income vs. spending breakdown and tailored saving tips',
+  },
+  {
     id: 'crm',
     label: 'Army CRM',
     shortLabel: 'Contacts',

@@ -4,6 +4,7 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from 'react-native';
 import {
@@ -20,7 +21,11 @@ import { useTheme } from '../../context/ThemeContext';
 import type { DuoLayoutState } from '../../hooks/useDuoLayout';
 import type { AppStore } from '../../store/useAppStore';
 import { FONT_MONO, FONT_SANS, RADII } from '../../theme/tokens';
-import type { ThemePreference } from '../../types/models';
+import {
+  CURRENCY_SYMBOLS,
+  type CurrencyCode,
+  type ThemePreference,
+} from '../../types/models';
 
 interface SettingsModuleProps {
   store: AppStore;
@@ -197,6 +202,66 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
               ]}
             />
 
+            <View style={styles.cardRowVertical}>
+              <View>
+                <Text style={[styles.rowTitle, { color: theme.ink }]}>
+                  Navigation Bar Position
+                </Text>
+                <Text style={[styles.rowDesc, { color: theme.inkSecondary }]}>
+                  Auto places the vertical rail inside iPhone Duo’s right control
+                  band (or left in Split View) for full outer-screen height
+                </Text>
+              </View>
+              <View style={styles.segmentedRow}>
+                {(
+                  [
+                    { id: 'auto', label: 'Auto' },
+                    { id: 'right', label: 'Right' },
+                    { id: 'left', label: 'Left' },
+                    { id: 'bottom', label: 'Bottom' },
+                  ] as const
+                ).map((pos) => {
+                  const active = (store.settings.navPosition ?? 'auto') === pos.id;
+                  return (
+                    <Pressable
+                      key={pos.id}
+                      nativeID={`settings-nav-${pos.id}`}
+                      onPress={() => store.updateSettings({ navPosition: pos.id })}
+                      style={[
+                        styles.segmentBtn,
+                        {
+                          backgroundColor: active
+                            ? theme.accentSoft
+                            : theme.surfaceSubtle,
+                          borderColor: active ? theme.accent : theme.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.segmentText,
+                          {
+                            color: active
+                              ? theme.accentText
+                              : theme.inkSecondary,
+                          },
+                        ]}
+                      >
+                        {pos.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View
+              style={[
+                styles.divider,
+                { backgroundColor: theme.border },
+              ]}
+            />
+
             <Pressable
               onPress={() =>
                 store.updateSettings({
@@ -292,7 +357,11 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
                 Navigation Chrome
               </Text>
               <Text style={[styles.diagValue, { color: theme.ink }]}>
-                {layout.useSideRail ? 'Vertical Side Rail' : 'Bottom Tab Bar'}
+                {layout.railEdge === 'right'
+                  ? 'Right Side Rail (Duo)'
+                  : layout.railEdge === 'left'
+                    ? 'Left Side Rail'
+                    : 'Bottom Tab Bar'}
               </Text>
             </View>
 
@@ -342,6 +411,130 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
                 API” and “Viewport Segments API” under Settings → Apps → Safari
                 → Advanced → Feature Flags.
               </Text>
+            </View>
+          </View>
+        </View>
+
+        {/* Money & Assistant */}
+        <View style={styles.section}>
+          <Text style={[styles.sectionKicker, { color: theme.inkMuted }]}>
+            MONEY &amp; ASSISTANT
+          </Text>
+          <View
+            style={[
+              styles.card,
+              { backgroundColor: theme.surface, borderColor: theme.border },
+            ]}
+          >
+            <View style={styles.cardRowVertical}>
+              <Text style={[styles.rowTitle, { color: theme.ink }]}>
+                Currency &amp; Monthly Savings Target
+              </Text>
+              <View style={styles.segmentedRow}>
+                {(['ILS', 'USD', 'EUR'] as CurrencyCode[]).map((code) => {
+                  const active = (store.settings.currency ?? 'ILS') === code;
+                  return (
+                    <Pressable
+                      key={code}
+                      onPress={() => store.updateSettings({ currency: code })}
+                      style={[
+                        styles.segmentBtn,
+                        {
+                          backgroundColor: active
+                            ? theme.accent
+                            : theme.surfaceSubtle,
+                          borderColor: active ? theme.accent : theme.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.segmentText,
+                          {
+                            color: active
+                              ? theme.accentInk
+                              : theme.inkSecondary,
+                            fontFamily: FONT_MONO,
+                          },
+                        ]}
+                      >
+                        {CURRENCY_SYMBOLS[code]} {code}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <View style={styles.segmentedRow}>
+                {[10, 20, 30, 40].map((pct) => {
+                  const active =
+                    (store.settings.savingsTargetPercent ?? 20) === pct;
+                  return (
+                    <Pressable
+                      key={pct}
+                      onPress={() =>
+                        store.updateSettings({ savingsTargetPercent: pct })
+                      }
+                      style={[
+                        styles.segmentBtn,
+                        {
+                          backgroundColor: active
+                            ? theme.accentSoft
+                            : theme.surfaceSubtle,
+                          borderColor: active ? theme.accent : theme.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.segmentText,
+                          {
+                            color: active
+                              ? theme.accentText
+                              : theme.inkSecondary,
+                            fontFamily: FONT_MONO,
+                          },
+                        ]}
+                      >
+                        {pct}%
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View style={[styles.divider, { backgroundColor: theme.border }]} />
+
+            <View style={styles.cardRowVertical}>
+              <View>
+                <Text style={[styles.rowTitle, { color: theme.ink }]}>
+                  Optional Gemini API Key (Gemini 3.8 Flash)
+                </Text>
+                <Text style={[styles.rowDesc, { color: theme.inkSecondary }]}>
+                  Built-in quick commands run locally offline with no key. Add
+                  your own Gemini key (stored only on this device) for open-ended
+                  financial coaching via Gemini 3.8 Flash.
+                </Text>
+              </View>
+              <TextInput
+                value={store.settings.geminiApiKey ?? ''}
+                onChangeText={(val) =>
+                  store.updateSettings({ geminiApiKey: val.trim() })
+                }
+                placeholder="AIza... (optional)"
+                placeholderTextColor={theme.inkMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={[
+                  styles.apiKeyInput,
+                  {
+                    color: theme.ink,
+                    backgroundColor: theme.surfaceSubtle,
+                    borderColor: theme.border,
+                  },
+                ]}
+              />
             </View>
           </View>
         </View>
@@ -411,7 +604,8 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
                   Start with an empty workspace
                 </Text>
                 <Text style={[styles.rowDesc, { color: theme.inkSecondary }]}>
-                  Clears starter shopping items, tasks, and sample army contacts
+                  Clears starter shopping items, tasks, transactions, and sample
+                  army contacts
                 </Text>
               </View>
               {confirmReset ? (
@@ -648,5 +842,14 @@ const styles = StyleSheet.create({
     fontFamily: FONT_SANS,
     fontSize: 12,
     fontWeight: '600',
+  },
+  apiKeyInput: {
+    height: 40,
+    borderRadius: RADII.sm,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    fontFamily: FONT_MONO,
+    fontSize: 16,
+    outlineStyle: 'none',
   },
 });

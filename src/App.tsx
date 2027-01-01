@@ -1,9 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { MessageSquare } from 'lucide-react';
+import { AssistantDrawer } from './components/AssistantDrawer';
 import { DuoNavigation } from './components/DuoNavigation';
 import { ThemeProvider, useTheme } from './context/ThemeContext';
 import { useDuoLayout } from './hooks/useDuoLayout';
 import { ArmyCrmModule } from './modules/crm/ArmyCrmModule';
+import { FinanceModule } from './modules/finance/FinanceModule';
 import { SettingsModule } from './modules/settings/SettingsModule';
 import { ShoppingModule } from './modules/shopping/ShoppingModule';
 import { TodoModule } from './modules/todos/TodoModule';
@@ -11,12 +14,13 @@ import { useAppStore, type AppStore } from './store/useAppStore';
 import { FONT_SANS, RADII } from './theme/tokens';
 import type { AppModuleId } from './types/models';
 
-type SplitPaneModule = 'shopping' | 'todos' | 'crm';
+type SplitPaneModule = 'shopping' | 'todos' | 'finance' | 'crm';
 
 const SPLIT_OPTIONS: ReadonlyArray<{ id: SplitPaneModule; label: string }> = [
-  { id: 'shopping', label: 'Shopping' },
+  { id: 'shopping', label: 'Shop' },
   { id: 'todos', label: 'To-Do' },
-  { id: 'crm', label: 'Contacts' },
+  { id: 'finance', label: 'Money' },
+  { id: 'crm', label: 'CRM' },
 ];
 
 function todayIso(): string {
@@ -28,15 +32,16 @@ function todayIso(): string {
 
 const AppShell: React.FC<{ store: AppStore }> = ({ store }) => {
   const { theme } = useTheme();
-  const layout = useDuoLayout();
+  const layout = useDuoLayout(store.settings.navPosition ?? 'auto');
   const [activeModule, setActiveModule] = useState<AppModuleId>(
     store.settings.defaultModule,
   );
   const [lastSingleModule, setLastSingleModule] = useState<SplitPaneModule>(
     'shopping',
   );
-  const [leftSplitModule, setLeftSplitModule] = useState<SplitPaneModule>('todos');
-  const [rightSplitModule, setRightSplitModule] = useState<SplitPaneModule>('crm');
+  const [leftSplitModule, setLeftSplitModule] = useState<SplitPaneModule>('finance');
+  const [rightSplitModule, setRightSplitModule] = useState<SplitPaneModule>('todos');
+  const [assistantOpen, setAssistantOpen] = useState(false);
 
   // If iPhone Duo folds shut while in Duo Split mode, seamlessly fall back to last focused module
   useEffect(() => {
@@ -46,7 +51,12 @@ const AppShell: React.FC<{ store: AppStore }> = ({ store }) => {
   }, [layout.isDualPane, activeModule, lastSingleModule]);
 
   const handleSelectModule = (mod: AppModuleId) => {
-    if (mod === 'shopping' || mod === 'todos' || mod === 'crm') {
+    if (
+      mod === 'shopping' ||
+      mod === 'todos' ||
+      mod === 'finance' ||
+      mod === 'crm'
+    ) {
       setLastSingleModule(mod);
     }
     setActiveModule(mod);
@@ -75,6 +85,9 @@ const AppShell: React.FC<{ store: AppStore }> = ({ store }) => {
     }
     if (mod === 'todos') {
       return <TodoModule store={store} layout={layout} embeddedCompact />;
+    }
+    if (mod === 'finance') {
+      return <FinanceModule store={store} layout={layout} embeddedCompact />;
     }
     return <ArmyCrmModule store={store} layout={layout} embeddedCompact />;
   };
@@ -167,6 +180,10 @@ const AppShell: React.FC<{ store: AppStore }> = ({ store }) => {
       return <TodoModule store={store} layout={layout} />;
     }
 
+    if (activeModule === 'finance') {
+      return <FinanceModule store={store} layout={layout} />;
+    }
+
     if (activeModule === 'crm') {
       return <ArmyCrmModule store={store} layout={layout} />;
     }
@@ -178,6 +195,13 @@ const AppShell: React.FC<{ store: AppStore }> = ({ store }) => {
     return <ShoppingModule store={store} layout={layout} />;
   };
 
+  // Let the side rail absorb its own edge safe-area inset so zero screen width is wasted!
+  const shellPaddingLeft =
+    layout.railEdge === 'left' ? 0 : 'env(safe-area-inset-left, 0px)';
+  const shellPaddingRight =
+    layout.railEdge === 'right' ? 0 : 'env(safe-area-inset-right, 0px)';
+  const contentPaddingTop = 'env(safe-area-inset-top, 0px)';
+
   return (
     <View
       style={[
@@ -185,16 +209,17 @@ const AppShell: React.FC<{ store: AppStore }> = ({ store }) => {
         {
           backgroundColor: theme.bg,
           flexDirection: layout.useSideRail ? 'row' : 'column',
-          paddingTop: 'env(safe-area-inset-top, 0px)',
-          paddingLeft: 'env(safe-area-inset-left, 0px)',
-          paddingRight: 'env(safe-area-inset-right, 0px)',
+          paddingLeft: shellPaddingLeft,
+          paddingRight: shellPaddingRight,
         },
       ]}
     >
-      {layout.useSideRail && (
+      {layout.railEdge === 'left' && (
         <DuoNavigation
           activeModule={activeModule}
           onSelectModule={handleSelectModule}
+          assistantOpen={assistantOpen}
+          onToggleAssistant={() => setAssistantOpen((p) => !p)}
           layout={layout}
           pendingShoppingCount={pendingShoppingCount}
           activeTodoCount={activeTodoCount}
@@ -202,20 +227,71 @@ const AppShell: React.FC<{ store: AppStore }> = ({ store }) => {
         />
       )}
 
-      <View role="main" style={styles.content}>
+      <View
+        role="main"
+        style={[
+          styles.content,
+          {
+            paddingTop: contentPaddingTop,
+          },
+        ]}
+      >
         {renderMainContent()}
+
+        {/* Bottom-bar mode Assistant button (only needed when side rail is disabled) */}
+        {!layout.useSideRail && !assistantOpen && (
+          <Pressable
+            nativeID="assistant-fab-btn"
+            accessibilityRole="button"
+            accessibilityLabel="Open LifeApp Assistant"
+            onPress={() => setAssistantOpen(true)}
+            style={({ pressed }) => [
+              styles.compactAssistantBtn,
+              {
+                backgroundColor: theme.accent,
+                borderColor: theme.borderStrong,
+                opacity: pressed ? 0.85 : 1,
+              },
+            ]}
+          >
+            <MessageSquare size={16} color={theme.accentInk} strokeWidth={2.1} />
+          </Pressable>
+        )}
       </View>
 
-      {!layout.useSideRail && (
+      {layout.railEdge === 'right' && (
         <DuoNavigation
           activeModule={activeModule}
           onSelectModule={handleSelectModule}
+          assistantOpen={assistantOpen}
+          onToggleAssistant={() => setAssistantOpen((p) => !p)}
           layout={layout}
           pendingShoppingCount={pendingShoppingCount}
           activeTodoCount={activeTodoCount}
           dueFollowUpCount={dueFollowUpCount}
         />
       )}
+
+      {layout.railEdge === 'bottom' && (
+        <DuoNavigation
+          activeModule={activeModule}
+          onSelectModule={handleSelectModule}
+          assistantOpen={assistantOpen}
+          onToggleAssistant={() => setAssistantOpen((p) => !p)}
+          layout={layout}
+          pendingShoppingCount={pendingShoppingCount}
+          activeTodoCount={activeTodoCount}
+          dueFollowUpCount={dueFollowUpCount}
+        />
+      )}
+
+      <AssistantDrawer
+        open={assistantOpen}
+        onClose={() => setAssistantOpen(false)}
+        store={store}
+        layout={layout}
+        onNavigateModule={handleSelectModule}
+      />
     </View>
   );
 };
@@ -244,6 +320,7 @@ const styles = StyleSheet.create({
     minWidth: 0,
     minHeight: 0,
     overflow: 'hidden',
+    position: 'relative',
   },
   duoSplitContainer: {
     flex: 1,
@@ -274,7 +351,20 @@ const styles = StyleSheet.create({
   },
   splitBarText: {
     fontFamily: FONT_SANS,
-    fontSize: 12,
+    fontSize: 11.5,
+  },
+  compactAssistantBtn: {
+    position: 'absolute',
+    right: 14,
+    bottom: 14,
+    width: 44,
+    height: 44,
+    borderRadius: 12,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 30,
+    cursor: 'pointer',
   },
 });
 

@@ -1,4 +1,10 @@
-export type AppModuleId = 'shopping' | 'todos' | 'crm' | 'duo-split' | 'settings';
+export type AppModuleId =
+  | 'shopping'
+  | 'todos'
+  | 'finance'
+  | 'crm'
+  | 'duo-split'
+  | 'settings';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
 
@@ -133,11 +139,79 @@ export interface TodoItem {
   completedAt?: string;
 }
 
+export type CurrencyCode = 'ILS' | 'USD' | 'EUR';
+
+export const CURRENCY_SYMBOLS: Record<CurrencyCode, string> = {
+  ILS: '₪',
+  USD: '$',
+  EUR: '€',
+};
+
+export type TransactionType = 'expense' | 'income';
+
+export type ExpenseCategory =
+  | 'Food & Dining'
+  | 'Groceries'
+  | 'Transport'
+  | 'Housing'
+  | 'Army & Gear'
+  | 'Health & Gym'
+  | 'Subscriptions'
+  | 'Shopping'
+  | 'Entertainment'
+  | 'Other';
+
+export const EXPENSE_CATEGORIES: readonly ExpenseCategory[] = [
+  'Food & Dining',
+  'Groceries',
+  'Transport',
+  'Housing',
+  'Army & Gear',
+  'Health & Gym',
+  'Subscriptions',
+  'Shopping',
+  'Entertainment',
+  'Other',
+] as const;
+
+export type IncomeCategory =
+  | 'Salary'
+  | 'Army / Reserve'
+  | 'Freelance'
+  | 'Gift / Refund'
+  | 'Other Income';
+
+export const INCOME_CATEGORIES: readonly IncomeCategory[] = [
+  'Salary',
+  'Army / Reserve',
+  'Freelance',
+  'Gift / Refund',
+  'Other Income',
+] as const;
+
+export interface Transaction {
+  id: string;
+  type: TransactionType;
+  amount: number;
+  title: string;
+  category: string;
+  date: string; // YYYY-MM-DD
+  note: string;
+  recurring: boolean;
+  createdAt: string;
+}
+
+export type NavPosition = 'auto' | 'right' | 'left' | 'bottom';
+
 export interface AppSettings {
   theme: ThemePreference;
-  defaultModule: 'shopping' | 'todos' | 'crm' | 'duo-split';
+  defaultModule: 'shopping' | 'todos' | 'finance' | 'crm' | 'duo-split';
+  navPosition: NavPosition;
   compactDensity: boolean;
   showCheckedItems: boolean;
+  currency: CurrencyCode;
+  savingsTargetPercent: number;
+  geminiApiKey: string;
 }
 
 export interface AppDataSnapshot {
@@ -146,6 +220,7 @@ export interface AppDataSnapshot {
   shoppingLists: ShoppingList[];
   shoppingItems: ShoppingItem[];
   todos: TodoItem[];
+  transactions: Transaction[];
   contacts: ArmyContact[];
   settings: AppSettings;
 }

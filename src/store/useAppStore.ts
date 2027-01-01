@@ -10,6 +10,8 @@ import type {
   TodoCategory,
   TodoItem,
   TodoPriority,
+  Transaction,
+  TransactionType,
 } from '../types/models';
 
 const STORAGE_KEY = 'lifeapp_duo_state_v1';
@@ -19,6 +21,7 @@ interface PersistedState {
   shoppingLists: ShoppingList[];
   shoppingItems: ShoppingItem[];
   todos: TodoItem[];
+  transactions: Transaction[];
   contacts: ArmyContact[];
   settings: AppSettings;
 }
@@ -323,11 +326,116 @@ function createInitialState(): PersistedState {
         completedAt: now,
       },
     ],
+    transactions: [
+      {
+        id: 'txn_1',
+        type: 'income',
+        amount: 9800,
+        title: 'Monthly Salary',
+        category: 'Salary',
+        date: offsetDate(-4),
+        note: 'Primary deposit',
+        recurring: true,
+        createdAt: now,
+      },
+      {
+        id: 'txn_2',
+        type: 'income',
+        amount: 1450,
+        title: 'Reserve Duty Stipend',
+        category: 'Army / Reserve',
+        date: offsetDate(-2),
+        note: '3-day reserve block',
+        recurring: false,
+        createdAt: now,
+      },
+      {
+        id: 'txn_3',
+        type: 'expense',
+        amount: 3200,
+        title: 'Apartment Rent',
+        category: 'Housing',
+        date: offsetDate(-3),
+        note: 'Monthly rent transfer',
+        recurring: true,
+        createdAt: now,
+      },
+      {
+        id: 'txn_4',
+        type: 'expense',
+        amount: 640,
+        title: 'Weekly Supermarket Run',
+        category: 'Groceries',
+        date: offsetDate(-2),
+        note: 'Produce, chicken, dairy',
+        recurring: false,
+        createdAt: now,
+      },
+      {
+        id: 'txn_5',
+        type: 'expense',
+        amount: 195,
+        title: 'Wolt Dinner & Takeout',
+        category: 'Food & Dining',
+        date: offsetDate(-1),
+        note: 'Late evening order',
+        recurring: false,
+        createdAt: now,
+      },
+      {
+        id: 'txn_6',
+        type: 'expense',
+        amount: 68,
+        title: 'Coffee & Pastry Runs',
+        category: 'Food & Dining',
+        date: offsetDate(0),
+        note: 'Morning café stop',
+        recurring: false,
+        createdAt: now,
+      },
+      {
+        id: 'txn_7',
+        type: 'expense',
+        amount: 280,
+        title: 'Fuel Fill-Up',
+        category: 'Transport',
+        date: offsetDate(-1),
+        note: 'Drive to base & back',
+        recurring: false,
+        createdAt: now,
+      },
+      {
+        id: 'txn_8',
+        type: 'expense',
+        amount: 169,
+        title: 'Gym & Streaming Bundle',
+        category: 'Subscriptions',
+        date: offsetDate(-3),
+        note: 'Auto-renew monthly',
+        recurring: true,
+        createdAt: now,
+      },
+      {
+        id: 'txn_9',
+        type: 'expense',
+        amount: 240,
+        title: 'Thermal Socks & Headlamp Batteries',
+        category: 'Army & Gear',
+        date: offsetDate(0),
+        note: 'Base kit restock',
+        recurring: false,
+        createdAt: now,
+      },
+    ],
     settings: {
       theme: 'system',
       defaultModule: 'shopping',
+      navPosition: 'auto',
       compactDensity: false,
       showCheckedItems: true,
+      currency: 'ILS',
+      savingsTargetPercent: 20,
+      geminiApiKey: '',
     },
   };
 }
@@ -348,6 +456,9 @@ function loadState(): PersistedState {
         ? parsed.shoppingItems
         : fallback.shoppingItems,
       todos: Array.isArray(parsed.todos) ? parsed.todos : fallback.todos,
+      transactions: Array.isArray(parsed.transactions)
+        ? parsed.transactions
+        : fallback.transactions,
       contacts: Array.isArray(parsed.contacts) ? parsed.contacts : fallback.contacts,
       settings: { ...fallback.settings, ...(parsed.settings ?? {}) },
     };
@@ -679,6 +790,71 @@ export function useAppStore() {
     }));
   }, []);
 
+  // --- Finance / Expense Actions ---
+  const addTransaction = useCallback(
+    (payload: {
+      type: TransactionType;
+      amount: number;
+      title: string;
+      category: string;
+      date?: string;
+      note?: string;
+      recurring?: boolean;
+    }): string => {
+      const id = makeId('txn');
+      const cleanAmount = Math.round(Math.abs(payload.amount) * 100) / 100;
+      const trimmedTitle = payload.title.trim();
+      if (!trimmedTitle || !Number.isFinite(cleanAmount) || cleanAmount <= 0) {
+        return id;
+      }
+      const entry: Transaction = {
+        id,
+        type: payload.type,
+        amount: cleanAmount,
+        title: trimmedTitle,
+        category: payload.category || (payload.type === 'income' ? 'Salary' : 'Other'),
+        date: payload.date?.trim() || offsetDate(0),
+        note: (payload.note ?? '').trim(),
+        recurring: Boolean(payload.recurring),
+        createdAt: new Date().toISOString(),
+      };
+      setState((prev) => ({
+        ...prev,
+        transactions: [entry, ...prev.transactions],
+      }));
+      return id;
+    },
+    [],
+  );
+
+  const updateTransaction = useCallback(
+    (id: string, patch: Partial<Omit<Transaction, 'id' | 'createdAt'>>) => {
+      setState((prev) => ({
+        ...prev,
+        transactions: prev.transactions.map((t) =>
+          t.id === id
+            ? {
+                ...t,
+                ...patch,
+                amount:
+                  patch.amount !== undefined
+                    ? Math.round(Math.abs(patch.amount) * 100) / 100
+                    : t.amount,
+              }
+            : t,
+        ),
+      }));
+    },
+    [],
+  );
+
+  const deleteTransaction = useCallback((id: string) => {
+    setState((prev) => ({
+      ...prev,
+      transactions: prev.transactions.filter((t) => t.id !== id),
+    }));
+  }, []);
+
   // --- Settings & Data Portability ---
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
     setState((prev) => ({
@@ -694,6 +870,7 @@ export function useAppStore() {
       shoppingLists: state.shoppingLists,
       shoppingItems: state.shoppingItems,
       todos: state.todos,
+      transactions: state.transactions,
       contacts: state.contacts,
       settings: state.settings,
     };
@@ -711,6 +888,9 @@ export function useAppStore() {
           parsed.shoppingLists!.length > 0 ? parsed.shoppingLists! : prev.shoppingLists,
         shoppingItems: Array.isArray(parsed.shoppingItems) ? parsed.shoppingItems : [],
         todos: Array.isArray(parsed.todos) ? parsed.todos : prev.todos,
+        transactions: Array.isArray(parsed.transactions)
+          ? parsed.transactions
+          : prev.transactions,
         contacts: parsed.contacts!,
         settings: { ...prev.settings, ...(parsed.settings ?? {}) },
       }));
@@ -727,6 +907,7 @@ export function useAppStore() {
       shoppingLists: [{ id: 'list_main', name: 'Groceries', createdAt: now }],
       shoppingItems: [],
       todos: [],
+      transactions: [],
       contacts: [],
     }));
   }, []);
@@ -735,6 +916,7 @@ export function useAppStore() {
     shoppingLists: state.shoppingLists,
     shoppingItems: state.shoppingItems,
     todos: state.todos,
+    transactions: state.transactions,
     contacts: state.contacts,
     settings: state.settings,
     addShoppingList,
@@ -750,6 +932,9 @@ export function useAppStore() {
     toggleTodo,
     deleteTodo,
     clearCompletedTodos,
+    addTransaction,
+    updateTransaction,
+    deleteTransaction,
     addContact,
     updateContact,
     deleteContact,

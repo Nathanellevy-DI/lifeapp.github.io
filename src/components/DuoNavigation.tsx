@@ -3,9 +3,11 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 import {
   Columns2,
   ListTodo,
+  MessageSquare,
   Settings,
   ShoppingBag,
   Users,
+  Wallet,
 } from 'lucide-react';
 import { APP_MODULES } from '../config/modules';
 import { useTheme } from '../context/ThemeContext';
@@ -16,6 +18,8 @@ import type { AppModuleId } from '../types/models';
 interface DuoNavigationProps {
   activeModule: AppModuleId;
   onSelectModule: (module: AppModuleId) => void;
+  assistantOpen: boolean;
+  onToggleAssistant: () => void;
   layout: DuoLayoutState;
   pendingShoppingCount: number;
   activeTodoCount: number;
@@ -28,6 +32,8 @@ function renderIcon(id: AppModuleId, color: string, size: number) {
       return <ShoppingBag size={size} color={color} strokeWidth={1.85} />;
     case 'todos':
       return <ListTodo size={size} color={color} strokeWidth={1.85} />;
+    case 'finance':
+      return <Wallet size={size} color={color} strokeWidth={1.85} />;
     case 'crm':
       return <Users size={size} color={color} strokeWidth={1.85} />;
     case 'duo-split':
@@ -38,13 +44,15 @@ function renderIcon(id: AppModuleId, color: string, size: number) {
 }
 
 /**
- * Adaptive navigation modeled directly after Apple HIG for iPhone Duo:
- * - Unfolded / inner landscape: Vertical left rail (64px) to maximize vertical screen real estate.
- * - Outer compact (5.4" closed): Clean, solid, low-profile bottom bar for one-handed thumb reach.
+ * Adaptive navigation modeled after Apple HIG for iPhone Duo:
+ * - Unfolded / inner landscape: Vertical left rail (64px) with Assistant toggle in footer.
+ * - Outer compact (5.4" closed): Solid 5-tab bottom bar (~90px per tab on 466px width).
  */
 export const DuoNavigation: React.FC<DuoNavigationProps> = ({
   activeModule,
   onSelectModule,
+  assistantOpen,
+  onToggleAssistant,
   layout,
   pendingShoppingCount,
   activeTodoCount,
@@ -66,6 +74,8 @@ export const DuoNavigation: React.FC<DuoNavigationProps> = ({
   if (layout.useSideRail) {
     const primaryModules = visibleModules.filter((m) => !m.footer);
     const footerModules = visibleModules.filter((m) => m.footer);
+    const isRight = layout.railEdge === 'right';
+    const hasSystemHeaderAbove = layout.railTopClearance > 60;
 
     return (
       <View
@@ -76,21 +86,22 @@ export const DuoNavigation: React.FC<DuoNavigationProps> = ({
           {
             width: layout.railWidth,
             backgroundColor: theme.railBg,
+            borderRightWidth: isRight ? 0 : 1,
+            borderLeftWidth: isRight ? 1 : 0,
             borderRightColor: theme.border,
+            borderLeftColor: theme.border,
+            paddingTop: layout.railTopClearance,
+            paddingBottom: 'max(env(safe-area-inset-bottom, 0px), 10px)',
           },
         ]}
       >
-        {/* Minimal Brand Monogram */}
-        <View style={styles.railBrandWrap}>
-          <View
-            style={[
-              styles.brandMark,
-              { backgroundColor: theme.accent },
-            ]}
-          >
-            <Text style={[styles.brandLetter, { color: theme.accentInk }]}>L</Text>
+        {!hasSystemHeaderAbove && (
+          <View style={styles.railBrandWrap}>
+            <View style={[styles.brandMark, { backgroundColor: theme.accent }]}>
+              <Text style={[styles.brandLetter, { color: theme.accentInk }]}>L</Text>
+            </View>
           </View>
-        </View>
+        )}
 
         <View style={styles.railGroup}>
           {primaryModules.map((mod) => {
@@ -115,7 +126,7 @@ export const DuoNavigation: React.FC<DuoNavigationProps> = ({
                 ]}
               >
                 <View style={styles.iconBox}>
-                  {renderIcon(mod.id, iconColor, 20)}
+                  {renderIcon(mod.id, iconColor, 19)}
                   {badge > 0 && (
                     <View
                       style={[
@@ -146,7 +157,41 @@ export const DuoNavigation: React.FC<DuoNavigationProps> = ({
           })}
         </View>
 
-        <View style={[styles.railFooter, { paddingBottom: 12 }]}>
+        <View style={[styles.railFooter, { paddingBottom: 10 }]}>
+          <Pressable
+            nativeID="nav-rail-assistant"
+            accessibilityRole="button"
+            accessibilityLabel="Toggle LifeApp Assistant"
+            onPress={onToggleAssistant}
+            style={({ pressed }) => [
+              styles.railItem,
+              {
+                backgroundColor: assistantOpen
+                  ? theme.accent
+                  : theme.surfaceSubtle,
+                opacity: pressed ? 0.78 : 1,
+              },
+            ]}
+          >
+            <MessageSquare
+              size={18}
+              color={assistantOpen ? theme.accentInk : theme.ink}
+              strokeWidth={1.9}
+            />
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.railLabel,
+                {
+                  color: assistantOpen ? theme.accentInk : theme.ink,
+                  fontWeight: '600',
+                },
+              ]}
+            >
+              Chat
+            </Text>
+          </Pressable>
+
           {footerModules.map((mod) => {
             const active = activeModule === mod.id;
             const iconColor = active ? theme.accentText : theme.inkSecondary;
@@ -166,7 +211,7 @@ export const DuoNavigation: React.FC<DuoNavigationProps> = ({
                   },
                 ]}
               >
-                {renderIcon(mod.id, iconColor, 19)}
+                {renderIcon(mod.id, iconColor, 18)}
                 <Text
                   numberOfLines={1}
                   style={[
@@ -187,7 +232,7 @@ export const DuoNavigation: React.FC<DuoNavigationProps> = ({
     );
   }
 
-  // Outer compact display (466 x 678 folded iPhone Duo) — clean thumb-reachable bottom bar
+  // Outer compact display (466 x 678 folded iPhone Duo) — 5 crisp bottom tabs
   return (
     <View
       role="navigation"
@@ -269,24 +314,24 @@ const styles = StyleSheet.create({
     borderRightWidth: 1,
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingTop: 14,
+    paddingTop: 12,
     paddingHorizontal: 6,
     flexShrink: 0,
   },
   railBrandWrap: {
-    marginBottom: 14,
+    marginBottom: 10,
     alignItems: 'center',
   },
   brandMark: {
-    width: 34,
-    height: 34,
+    width: 32,
+    height: 32,
     borderRadius: 9,
     alignItems: 'center',
     justifyContent: 'center',
   },
   brandLetter: {
     fontFamily: FONT_SANS,
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: '700',
     letterSpacing: -0.3,
   },
@@ -294,20 +339,20 @@ const styles = StyleSheet.create({
     flex: 1,
     width: '100%',
     alignItems: 'center',
-    gap: 6,
+    gap: 4,
   },
   railFooter: {
     width: '100%',
     alignItems: 'center',
-    gap: 6,
+    gap: 4,
   },
   railItem: {
     width: 52,
-    paddingVertical: 8,
+    paddingVertical: 6.5,
     borderRadius: RADII.sm,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 4,
+    gap: 3,
     cursor: 'pointer',
   },
   iconBox: {
@@ -334,7 +379,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     borderTopWidth: 1,
     paddingTop: 6,
-    paddingHorizontal: 8,
+    paddingHorizontal: 4,
     alignItems: 'center',
     justifyContent: 'space-around',
     flexShrink: 0,
@@ -349,7 +394,7 @@ const styles = StyleSheet.create({
   },
   bottomTabPill: {
     position: 'relative',
-    paddingHorizontal: 14,
+    paddingHorizontal: 11,
     paddingVertical: 5,
     borderRadius: RADII.pill,
     alignItems: 'center',
@@ -358,11 +403,11 @@ const styles = StyleSheet.create({
   bottomBadge: {
     position: 'absolute',
     top: 0,
-    right: 4,
-    minWidth: 16,
-    height: 16,
+    right: 2,
+    minWidth: 15,
+    height: 15,
     borderRadius: 8,
-    paddingHorizontal: 4,
+    paddingHorizontal: 3.5,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -374,6 +419,6 @@ const styles = StyleSheet.create({
   },
   bottomTabLabel: {
     fontFamily: FONT_SANS,
-    fontSize: 11,
+    fontSize: 10.5,
   },
 });
