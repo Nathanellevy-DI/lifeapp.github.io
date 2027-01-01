@@ -340,6 +340,157 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
                 />
               </View>
             </Pressable>
+
+            <View style={[styles.divider, { backgroundColor: theme.border }]} />
+
+            <Pressable
+              nativeID="settings-open-on-chat-toggle"
+              onPress={() =>
+                store.updateSettings({
+                  openOnAssistant: !(store.settings.openOnAssistant ?? true),
+                })
+              }
+              style={styles.cardRow}
+            >
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.rowTitle, { color: theme.ink }]}>
+                  Open app on AI Chat
+                </Text>
+                <Text style={[styles.rowDesc, { color: theme.inkSecondary }]}>
+                  Launch straight into your saved AI Chat when opening LifeApp
+                </Text>
+              </View>
+              <View
+                style={[
+                  styles.switchTrack,
+                  {
+                    backgroundColor: (store.settings.openOnAssistant ?? true)
+                      ? theme.accent
+                      : theme.surfaceSubtle,
+                    borderColor: (store.settings.openOnAssistant ?? true)
+                      ? theme.accent
+                      : theme.borderStrong,
+                  },
+                ]}
+              >
+                <View
+                  style={[
+                    styles.switchThumb,
+                    {
+                      backgroundColor: (store.settings.openOnAssistant ?? true)
+                        ? '#FFFFFF'
+                        : theme.inkMuted,
+                      transform: [
+                        {
+                          translateX: (store.settings.openOnAssistant ?? true)
+                            ? 16
+                            : 0,
+                        },
+                      ],
+                    },
+                  ]}
+                />
+              </View>
+            </Pressable>
+
+            <View style={[styles.divider, { backgroundColor: theme.border }]} />
+
+            <Pressable
+              nativeID="settings-voice-autospeak-toggle"
+              onPress={() =>
+                store.updateSettings({
+                  voiceAutoSpeak: !(store.settings.voiceAutoSpeak ?? false),
+                })
+              }
+              style={styles.cardRow}
+            >
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.rowTitle, { color: theme.ink }]}>
+                  Speak AI replies aloud
+                </Text>
+                <Text style={[styles.rowDesc, { color: theme.inkSecondary }]}>
+                  Automatically read assistant responses out loud for hands-free
+                  voice chat
+                </Text>
+              </View>
+              <View
+                style={[
+                  styles.switchTrack,
+                  {
+                    backgroundColor: (store.settings.voiceAutoSpeak ?? false)
+                      ? theme.accent
+                      : theme.surfaceSubtle,
+                    borderColor: (store.settings.voiceAutoSpeak ?? false)
+                      ? theme.accent
+                      : theme.borderStrong,
+                  },
+                ]}
+              >
+                <View
+                  style={[
+                    styles.switchThumb,
+                    {
+                      backgroundColor: (store.settings.voiceAutoSpeak ?? false)
+                        ? '#FFFFFF'
+                        : theme.inkMuted,
+                      transform: [
+                        {
+                          translateX: (store.settings.voiceAutoSpeak ?? false)
+                            ? 16
+                            : 0,
+                        },
+                      ],
+                    },
+                  ]}
+                />
+              </View>
+            </Pressable>
+
+            <View style={[styles.divider, { backgroundColor: theme.border }]} />
+
+            <View style={styles.cardRowVertical}>
+              <Text style={[styles.rowTitle, { color: theme.ink }]}>
+                Voice Input Language
+              </Text>
+              <View style={styles.segmentedRow}>
+                {(
+                  [
+                    { id: 'en-US', label: 'English (US)' },
+                    { id: 'he-IL', label: 'עברית (Hebrew)' },
+                  ] as const
+                ).map((opt) => {
+                  const active = (store.settings.voiceLang ?? 'en-US') === opt.id;
+                  return (
+                    <Pressable
+                      key={opt.id}
+                      onPress={() => store.updateSettings({ voiceLang: opt.id })}
+                      style={[
+                        styles.segmentBtn,
+                        {
+                          backgroundColor: active
+                            ? theme.accentSoft
+                            : theme.surfaceSubtle,
+                          borderColor: active ? theme.accent : theme.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.segmentText,
+                          {
+                            color: active
+                              ? theme.accentText
+                              : theme.inkSecondary,
+                          },
+                        ]}
+                      >
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
           </View>
         </View>
 

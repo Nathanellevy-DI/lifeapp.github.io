@@ -41,7 +41,9 @@ const AppShell: React.FC<{ store: AppStore }> = ({ store }) => {
   );
   const [leftSplitModule, setLeftSplitModule] = useState<SplitPaneModule>('finance');
   const [rightSplitModule, setRightSplitModule] = useState<SplitPaneModule>('todos');
-  const [assistantOpen, setAssistantOpen] = useState(false);
+  const [assistantOpen, setAssistantOpen] = useState<boolean>(
+    () => store.settings.openOnAssistant ?? true,
+  );
 
   // If iPhone Duo folds shut while in Duo Split mode, seamlessly fall back to last focused module
   useEffect(() => {

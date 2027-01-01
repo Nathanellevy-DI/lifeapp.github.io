@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Linking,
   Pressable,
@@ -16,11 +16,15 @@ import {
   Cpu,
   ImagePlus,
   MessageSquare,
+  Mic,
   Pencil,
   Play,
   Plus,
   Send,
+  Square,
   Trash2,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
@@ -43,6 +47,13 @@ import {
   type AssistantActionLink,
   type AssistantMessage,
 } from '../utils/assistantEngine';
+import {
+  speakText,
+  startVoiceRecognition,
+  stopSpeaking,
+  unlockSpeech,
+  type VoiceSession,
+} from '../utils/voiceEngine';
 
 function compressImageFile(file: File, maxDim = 1280): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -133,15 +144,9 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
     Record<string, boolean>
   >({});
   const [copiedFlag, setCopiedFlag] = useState(false);
-  const [messages, setMessages] = useState<AssistantMessage[]>([
-    {
-      id: 'welcome',
-      role: 'assistant',
-      createdAt: new Date().toISOString(),
-      text:
-        'Ready. Chat with any specialist in your Crew, snap/attach a receipt or photo for Nemotron Vision, run instant shortcuts ("spent 45 on coffee"), or Dispatch agents in parallel.',
-    },
-  ]);
+  const [listening, setListening] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
 
   // --- Crew Trainer state ---
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
@@ -165,8 +170,9 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
   const [dispatching, setDispatching] = useState(false);
   const [dispatchResults, setDispatchResults] = useState<DispatchCardState[]>([]);
 
-  const scrollRef = useRef<unknown>(null);
+  const scrollRef = useRef<{ scrollToEnd?: (opts?: { animated?: boolean }) => void } | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const voiceSessionRef = useRef<VoiceSession | null>(null);
 
   const activeChatAgent = useMemo(
     () => store.agents.find((a) => a.id === selectedAgentId) ?? null,
@@ -178,7 +184,50 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
     [store.agents, editingAgentId],
   );
 
+  const savedThread = useMemo(
+    () => store.chatThreads[selectedAgentId] ?? [],
+    [store.chatThreads, selectedAgentId],
+  );
+
+  const messages: AssistantMessage[] = useMemo(() => {
+    if (savedThread.length > 0) return savedThread;
+    return [
+      {
+        id: 'welcome',
+        role: 'assistant',
+        createdAt: new Date().toISOString(),
+        agentName: activeChatAgent?.name,
+        text: activeChatAgent
+          ? `${activeChatAgent.name} (${activeChatAgent.role}) is ready. Your messages here are saved automatically on this device — type, tap the Mic to speak, or attach a photo.`
+          : 'Ready. Your chats are saved automatically on this device. Tap the Mic to speak, attach a photo/receipt, or use instant shortcuts ("spent 45 on coffee", "buy milk x2").',
+      },
+    ];
+  }, [savedThread, activeChatAgent]);
+
+  // Stop any active mic or speech output when closing drawer
+  useEffect(() => {
+    if (!open) {
+      voiceSessionRef.current?.abort();
+      voiceSessionRef.current = null;
+      setListening(false);
+      stopSpeaking();
+      setSpeakingMsgId(null);
+    }
+  }, [open]);
+
+  // Auto-scroll to newest message
+  useEffect(() => {
+    if (!open || tab !== 'chat') return;
+    const t = setTimeout(() => {
+      scrollRef.current?.scrollToEnd?.({ animated: true });
+    }, 60);
+    return () => clearTimeout(t);
+  }, [open, tab, savedThread.length, busy, streamingDraft?.content]);
+
   if (!open) return null;
+
+  const voiceLang = store.settings.voiceLang ?? 'en-US';
+  const voiceAutoSpeak = store.settings.voiceAutoSpeak ?? false;
 
   const connectedProviders: string[] = [];
   if (store.settings.nvidiaApiKey?.trim()) connectedProviders.push('NVIDIA');
@@ -201,10 +250,31 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
     }
   };
 
-  const sendPrompt = async (promptText: string) => {
+  const handleToggleSpeakMessage = (msgId: string, text: string) => {
+    if (speakingMsgId === msgId) {
+      stopSpeaking();
+      setSpeakingMsgId(null);
+      return;
+    }
+    setSpeakingMsgId(msgId);
+    const ok = speakText(text, voiceLang, () => {
+      setSpeakingMsgId((cur) => (cur === msgId ? null : cur));
+    });
+    if (!ok) setSpeakingMsgId(null);
+  };
+
+  const sendPrompt = async (promptText: string, forceSpeak = false) => {
     const trimmed = promptText.trim();
     const attachedImage = pendingImage;
     if ((!trimmed && !attachedImage) || busy) return;
+
+    const shouldSpeak = forceSpeak || voiceAutoSpeak;
+    if (shouldSpeak) {
+      unlockSpeech();
+    }
+
+    const threadId = selectedAgentId;
+    const historySnapshot = savedThread;
 
     const userMsg: AssistantMessage = {
       id: `u_${Date.now()}`,
@@ -213,9 +283,10 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
       imageUrl: attachedImage ?? undefined,
       createdAt: new Date().toISOString(),
     };
-    setMessages((prev) => [...prev, userMsg]);
+    store.appendChatMessage(threadId, userMsg);
     setInput('');
     setPendingImage(null);
+    setVoiceError(null);
     setBusy(true);
     setStreamingDraft(null);
 
@@ -223,15 +294,16 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
       const result = await runAssistantCommand(
         trimmed,
         store,
-        messages,
+        historySnapshot,
         activeChatAgent,
         {
           imageUrl: attachedImage ?? undefined,
           onStream: (chunk) => setStreamingDraft(chunk),
         },
       );
+      const replyId = `a_${Date.now() + 1}`;
       const replyMsg: AssistantMessage = {
-        id: `a_${Date.now() + 1}`,
+        id: replyId,
         role: 'assistant',
         text: result.text,
         reasoning: result.reasoning,
@@ -240,10 +312,57 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
         links: result.links,
         createdAt: new Date().toISOString(),
       };
-      setMessages((prev) => [...prev, replyMsg]);
+      store.appendChatMessage(threadId, replyMsg);
+
+      if (shouldSpeak && result.text) {
+        setSpeakingMsgId(replyId);
+        speakText(result.text, voiceLang, () => {
+          setSpeakingMsgId((cur) => (cur === replyId ? null : cur));
+        });
+      }
     } finally {
       setStreamingDraft(null);
       setBusy(false);
+    }
+  };
+
+  const handleToggleVoiceInput = () => {
+    if (listening) {
+      voiceSessionRef.current?.stop();
+      voiceSessionRef.current = null;
+      setListening(false);
+      return;
+    }
+
+    setVoiceError(null);
+    stopSpeaking();
+    setSpeakingMsgId(null);
+    if (voiceAutoSpeak) {
+      unlockSpeech();
+    }
+
+    const session = startVoiceRecognition({
+      lang: voiceLang,
+      onInterim: (transcript) => setInput(transcript),
+      onFinal: (transcript) => {
+        setListening(false);
+        voiceSessionRef.current = null;
+        void sendPrompt(transcript, voiceAutoSpeak);
+      },
+      onError: (errMsg) => {
+        setVoiceError(errMsg);
+        setListening(false);
+        voiceSessionRef.current = null;
+      },
+      onEnd: () => {
+        setListening(false);
+        voiceSessionRef.current = null;
+      },
+    });
+
+    if (session) {
+      voiceSessionRef.current = session;
+      setListening(true);
     }
   };
 
@@ -802,39 +921,148 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
       >
         {/* Header */}
         <View style={[styles.header, { borderBottomColor: theme.border }]}>
-          <View style={styles.headerLeft}>
+          <View style={[styles.headerLeft, { flex: 1, minWidth: 0 }]}>
             <View
               style={[styles.headerIcon, { backgroundColor: theme.accentSoft }]}
             >
               <Bot size={16} color={theme.accentText} strokeWidth={2} />
             </View>
-            <View>
-              <Text style={[styles.headerTitle, { color: theme.ink }]}>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text
+                numberOfLines={1}
+                style={[styles.headerTitle, { color: theme.ink }]}
+              >
                 Agent Crew
               </Text>
-              <Text style={[styles.headerSub, { color: theme.inkMuted }]}>
+              <Text
+                numberOfLines={1}
+                style={[styles.headerSub, { color: theme.inkMuted }]}
+              >
                 {connectedProviders.length > 0
                   ? `${store.agents.length} agents · ${connectedProviders.join(' + ')}`
-                  : `${store.agents.length} agents · Offline commands`}
+                  : `${store.agents.length} agents · Saved locally`}
               </Text>
             </View>
           </View>
 
-          <Pressable
-            nativeID="assistant-close-btn"
-            accessibilityRole="button"
-            accessibilityLabel="Close Agent Crew"
-            onPress={onClose}
-            style={({ pressed }) => [
-              styles.closeBtn,
-              {
-                backgroundColor: theme.surfaceSubtle,
-                opacity: pressed ? 0.75 : 1,
-              },
-            ]}
-          >
-            <X size={16} color={theme.inkSecondary} strokeWidth={2} />
-          </Pressable>
+          <View style={styles.headerActions}>
+            {tab === 'chat' && (
+              <>
+                <Pressable
+                  nativeID="assistant-voice-lang-btn"
+                  accessibilityRole="button"
+                  accessibilityLabel="Switch voice language between English and Hebrew"
+                  onPress={() =>
+                    store.updateSettings({
+                      voiceLang: voiceLang === 'he-IL' ? 'en-US' : 'he-IL',
+                    })
+                  }
+                  style={({ pressed }) => [
+                    styles.headerPillBtn,
+                    {
+                      backgroundColor: theme.surfaceSubtle,
+                      borderColor: theme.border,
+                      opacity: pressed ? 0.75 : 1,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.headerPillText,
+                      { color: theme.inkSecondary },
+                    ]}
+                  >
+                    {voiceLang === 'he-IL' ? 'עב' : 'EN'}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  nativeID="assistant-autospeak-btn"
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    voiceAutoSpeak
+                      ? 'Disable spoken AI replies'
+                      : 'Enable spoken AI replies'
+                  }
+                  onPress={() => {
+                    const next = !voiceAutoSpeak;
+                    store.updateSettings({ voiceAutoSpeak: next });
+                    if (!next) {
+                      stopSpeaking();
+                      setSpeakingMsgId(null);
+                    } else {
+                      unlockSpeech();
+                    }
+                  }}
+                  style={({ pressed }) => [
+                    styles.closeBtn,
+                    {
+                      backgroundColor: voiceAutoSpeak
+                        ? theme.accentSoft
+                        : theme.surfaceSubtle,
+                      opacity: pressed ? 0.75 : 1,
+                    },
+                  ]}
+                >
+                  {voiceAutoSpeak ? (
+                    <Volume2
+                      size={15}
+                      color={theme.accentText}
+                      strokeWidth={2}
+                    />
+                  ) : (
+                    <VolumeX
+                      size={15}
+                      color={theme.inkSecondary}
+                      strokeWidth={2}
+                    />
+                  )}
+                </Pressable>
+
+                {savedThread.length > 0 && (
+                  <Pressable
+                    nativeID="assistant-clear-chat-btn"
+                    accessibilityRole="button"
+                    accessibilityLabel="Clear saved chat history"
+                    onPress={() => {
+                      stopSpeaking();
+                      setSpeakingMsgId(null);
+                      store.clearChatThread(selectedAgentId);
+                    }}
+                    style={({ pressed }) => [
+                      styles.closeBtn,
+                      {
+                        backgroundColor: theme.surfaceSubtle,
+                        opacity: pressed ? 0.75 : 1,
+                      },
+                    ]}
+                  >
+                    <Trash2
+                      size={14}
+                      color={theme.inkSecondary}
+                      strokeWidth={2}
+                    />
+                  </Pressable>
+                )}
+              </>
+            )}
+
+            <Pressable
+              nativeID="assistant-close-btn"
+              accessibilityRole="button"
+              accessibilityLabel="Close Agent Crew"
+              onPress={onClose}
+              style={({ pressed }) => [
+                styles.closeBtn,
+                {
+                  backgroundColor: theme.surfaceSubtle,
+                  opacity: pressed ? 0.75 : 1,
+                },
+              ]}
+            >
+              <X size={16} color={theme.inkSecondary} strokeWidth={2} />
+            </Pressable>
+          </View>
         </View>
 
         {/* 3-Tab Switcher: Chat | Crew | Dispatch */}
@@ -1016,28 +1244,65 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
                             },
                       ]}
                     >
-                      {!isUser && (msg.agentName || msg.modelLabel) && (
+                      {!isUser && (
                         <View style={styles.bubbleMetaRow}>
-                          {!!msg.agentName && (
-                            <Text
-                              style={[
-                                styles.bubbleAgentName,
-                                { color: theme.accentText },
-                              ]}
-                            >
-                              {msg.agentName}
-                            </Text>
-                          )}
-                          {!!msg.modelLabel && (
-                            <Text
-                              style={[
-                                styles.bubbleModelTag,
-                                { color: theme.inkMuted },
-                              ]}
-                            >
-                              {msg.modelLabel}
-                            </Text>
-                          )}
+                          <View style={styles.bubbleMetaLeft}>
+                            {!!msg.agentName && (
+                              <Text
+                                style={[
+                                  styles.bubbleAgentName,
+                                  { color: theme.accentText },
+                                ]}
+                              >
+                                {msg.agentName}
+                              </Text>
+                            )}
+                            {!!msg.modelLabel && (
+                              <Text
+                                style={[
+                                  styles.bubbleModelTag,
+                                  { color: theme.inkMuted },
+                                ]}
+                              >
+                                {msg.modelLabel}
+                              </Text>
+                            )}
+                          </View>
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={
+                              speakingMsgId === msg.id
+                                ? 'Stop reading aloud'
+                                : 'Read reply aloud'
+                            }
+                            onPress={() =>
+                              handleToggleSpeakMessage(msg.id, msg.text)
+                            }
+                            style={({ pressed }) => [
+                              styles.speakMsgBtn,
+                              {
+                                backgroundColor:
+                                  speakingMsgId === msg.id
+                                    ? theme.accentSoft
+                                    : 'transparent',
+                                opacity: pressed ? 0.7 : 1,
+                              },
+                            ]}
+                          >
+                            {speakingMsgId === msg.id ? (
+                              <Square
+                                size={11}
+                                color={theme.accentText}
+                                strokeWidth={2.2}
+                              />
+                            ) : (
+                              <Volume2
+                                size={12}
+                                color={theme.inkMuted}
+                                strokeWidth={2}
+                              />
+                            )}
+                          </Pressable>
                         </View>
                       )}
 
@@ -1270,6 +1535,50 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
               </View>
             )}
 
+            {/* Live Listening / Voice Error Banner */}
+            {(listening || voiceError) && (
+              <View
+                style={[
+                  styles.voiceBanner,
+                  {
+                    backgroundColor: listening
+                      ? theme.amberSoft
+                      : theme.dangerSoft,
+                    borderTopColor: theme.border,
+                  },
+                ]}
+              >
+                <View
+                  style={[
+                    styles.voiceDot,
+                    {
+                      backgroundColor: listening ? theme.amber : theme.danger,
+                    },
+                  ]}
+                />
+                <Text
+                  style={[
+                    styles.voiceBannerText,
+                    {
+                      color: listening ? theme.amberText : theme.danger,
+                    },
+                  ]}
+                >
+                  {listening
+                    ? `Listening (${voiceLang === 'he-IL' ? 'עברית' : 'English'}) — speak now, or tap Stop to send`
+                    : voiceError}
+                </Text>
+                {!listening && voiceError && (
+                  <Pressable
+                    onPress={() => setVoiceError(null)}
+                    style={{ padding: 4, cursor: 'pointer' }}
+                  >
+                    <X size={13} color={theme.danger} strokeWidth={2} />
+                  </Pressable>
+                )}
+              </View>
+            )}
+
             {/* Chat Composer */}
             <View
               style={[
@@ -1315,11 +1624,13 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
                 onChangeText={setInput}
                 onSubmitEditing={() => void sendPrompt(input)}
                 placeholder={
-                  pendingImage
-                    ? 'Ask about this image (or tap send)...'
-                    : activeChatAgent
-                      ? `Message ${activeChatAgent.name}...`
-                      : 'Spent 45 coffee, attach a photo, or ask...'
+                  listening
+                    ? 'Listening...'
+                    : pendingImage
+                      ? 'Ask about this image (or tap send)...'
+                      : activeChatAgent
+                        ? `Message or speak to ${activeChatAgent.name}...`
+                        : 'Type, tap Mic to speak, or attach a photo...'
                 }
                 placeholderTextColor={theme.inkMuted}
                 returnKeyType="send"
@@ -1329,10 +1640,34 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
                   {
                     color: theme.ink,
                     backgroundColor: theme.surfaceSubtle,
-                    borderColor: theme.border,
+                    borderColor: listening ? theme.amber : theme.border,
                   },
                 ]}
               />
+              <Pressable
+                nativeID="assistant-mic-btn"
+                accessibilityRole="button"
+                accessibilityLabel={
+                  listening ? 'Stop listening and send' : 'Speak to AI'
+                }
+                onPress={handleToggleVoiceInput}
+                style={({ pressed }) => [
+                  styles.attachBtn,
+                  {
+                    backgroundColor: listening
+                      ? theme.amber
+                      : theme.surfaceSubtle,
+                    borderColor: listening ? theme.amber : theme.border,
+                    opacity: pressed ? 0.78 : 1,
+                  },
+                ]}
+              >
+                {listening ? (
+                  <Square size={15} color="#FFFFFF" strokeWidth={2.2} />
+                ) : (
+                  <Mic size={17} color={theme.inkSecondary} strokeWidth={2} />
+                )}
+              </Pressable>
               <Pressable
                 nativeID="assistant-send-btn"
                 accessibilityRole="button"
@@ -2453,5 +2788,63 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     cursor: 'pointer',
     flexShrink: 0,
+  },
+  headerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 0,
+  },
+  headerPillBtn: {
+    height: 32,
+    paddingHorizontal: 9,
+    borderRadius: RADII.sm,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    cursor: 'pointer',
+  },
+  headerPillText: {
+    fontFamily: FONT_MONO,
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  bubbleMetaLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    flexWrap: 'wrap',
+    flex: 1,
+    minWidth: 0,
+  },
+  speakMsgBtn: {
+    width: 24,
+    height: 24,
+    borderRadius: RADII.xs,
+    alignItems: 'center',
+    justifyContent: 'center',
+    cursor: 'pointer',
+    flexShrink: 0,
+  },
+  voiceBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderTopWidth: 1,
+    flexShrink: 0,
+  },
+  voiceDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    flexShrink: 0,
+  },
+  voiceBannerText: {
+    flex: 1,
+    fontFamily: FONT_SANS,
+    fontSize: 12,
+    fontWeight: '600',
   },
 });

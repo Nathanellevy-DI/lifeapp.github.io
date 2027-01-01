@@ -5,6 +5,7 @@ import type {
   AppSettings,
   ArmyContact,
   ContactInteraction,
+  SavedChatMessage,
   ShoppingCategory,
   ShoppingItem,
   ShoppingList,
@@ -25,6 +26,7 @@ interface PersistedState {
   transactions: Transaction[];
   contacts: ArmyContact[];
   agents: AgentProfile[];
+  chatThreads: Record<string, SavedChatMessage[]>;
   settings: AppSettings;
 }
 
@@ -525,9 +527,13 @@ function createInitialState(): PersistedState {
         createdAt: now,
       },
     ],
+    chatThreads: {},
     settings: {
       theme: 'system',
       defaultModule: 'shopping',
+      openOnAssistant: true,
+      voiceLang: 'en-US',
+      voiceAutoSpeak: false,
       navPosition: 'auto',
       compactDensity: false,
       showCheckedItems: true,
@@ -572,6 +578,10 @@ function loadState(): PersistedState {
         Array.isArray(parsed.agents) && parsed.agents.length > 0
           ? parsed.agents
           : fallback.agents,
+      chatThreads:
+        parsed.chatThreads && typeof parsed.chatThreads === 'object'
+          ? parsed.chatThreads
+          : {},
       settings: { ...fallback.settings, ...(parsed.settings ?? {}) },
     };
   } catch {
@@ -618,6 +628,18 @@ export function buildContactVCard(contact: ArmyContact): string {
   return lines.join('\r\n');
 }
 
+function stripChatImages(
+  threads: Record<string, SavedChatMessage[]>,
+): Record<string, SavedChatMessage[]> {
+  const out: Record<string, SavedChatMessage[]> = {};
+  for (const [k, msgs] of Object.entries(threads)) {
+    out[k] = msgs.map((m) =>
+      m.imageUrl?.startsWith('data:') ? { ...m, imageUrl: undefined } : m,
+    );
+  }
+  return out;
+}
+
 export function useAppStore() {
   const [state, setState] = useState<PersistedState>(loadState);
 
@@ -625,7 +647,15 @@ export function useAppStore() {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch {
-      // Ignore storage quota errors in private browsing
+      try {
+        const compacted: PersistedState = {
+          ...state,
+          chatThreads: stripChatImages(state.chatThreads),
+        };
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(compacted));
+      } catch {
+        // Ignore storage quota errors in private browsing
+      }
     }
   }, [state]);
 
@@ -1029,6 +1059,42 @@ export function useAppStore() {
     }));
   }, []);
 
+  // --- Chat History Actions ---
+  const appendChatMessage = useCallback(
+    (threadId: string, msg: SavedChatMessage) => {
+      setState((prev) => {
+        const existing = prev.chatThreads[threadId] ?? [];
+        const combined = [...existing, msg].slice(-80);
+        // Keep base64 data URIs only on the 2 most recent messages per thread to protect iOS storage quota
+        const compacted = combined.map((m, idx) =>
+          idx < combined.length - 2 && m.imageUrl?.startsWith('data:')
+            ? { ...m, imageUrl: undefined }
+            : m,
+        );
+        return {
+          ...prev,
+          chatThreads: {
+            ...prev.chatThreads,
+            [threadId]: compacted,
+          },
+        };
+      });
+    },
+    [],
+  );
+
+  const clearChatThread = useCallback((threadId: string) => {
+    setState((prev) => {
+      const next = { ...prev.chatThreads };
+      delete next[threadId];
+      return { ...prev, chatThreads: next };
+    });
+  }, []);
+
+  const clearAllChatThreads = useCallback(() => {
+    setState((prev) => ({ ...prev, chatThreads: {} }));
+  }, []);
+
   // --- Settings & Data Portability ---
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
     setState((prev) => ({
@@ -1047,6 +1113,7 @@ export function useAppStore() {
       transactions: state.transactions,
       contacts: state.contacts,
       agents: state.agents,
+      chatThreads: state.chatThreads,
       settings: state.settings,
     };
   }, [state]);
@@ -1071,6 +1138,10 @@ export function useAppStore() {
           Array.isArray(parsed.agents) && parsed.agents.length > 0
             ? parsed.agents
             : prev.agents,
+        chatThreads:
+          parsed.chatThreads && typeof parsed.chatThreads === 'object'
+            ? parsed.chatThreads
+            : prev.chatThreads,
         settings: { ...prev.settings, ...(parsed.settings ?? {}) },
       }));
       return { ok: true, message: 'Backup restored successfully.' };
@@ -1098,6 +1169,7 @@ export function useAppStore() {
     transactions: state.transactions,
     contacts: state.contacts,
     agents: state.agents,
+    chatThreads: state.chatThreads,
     settings: state.settings,
     addShoppingList,
     deleteShoppingList,
@@ -1126,6 +1198,9 @@ export function useAppStore() {
     deleteAgent,
     addAgentTrainingRule,
     removeAgentTrainingRule,
+    appendChatMessage,
+    clearChatThread,
+    clearAllChatThreads,
     updateSettings,
     exportSnapshot,
     importSnapshot,

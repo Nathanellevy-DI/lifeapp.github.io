@@ -524,9 +524,32 @@ export interface AgentProfile {
   createdAt: string;
 }
 
+export type VoiceLang = 'en-US' | 'he-IL';
+
+export interface SavedChatLink {
+  label: string;
+  action: 'navigate' | 'call' | 'whatsapp' | 'copy-feature' | 'github-issue';
+  target: string;
+}
+
+export interface SavedChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  reasoning?: string;
+  imageUrl?: string;
+  agentName?: string;
+  modelLabel?: string;
+  createdAt: string;
+  links?: SavedChatLink[];
+}
+
 export interface AppSettings {
   theme: ThemePreference;
   defaultModule: 'shopping' | 'todos' | 'finance' | 'crm' | 'duo-split';
+  openOnAssistant: boolean;
+  voiceLang: VoiceLang;
+  voiceAutoSpeak: boolean;
   navPosition: NavPosition;
   compactDensity: boolean;
   showCheckedItems: boolean;
@@ -554,5 +577,6 @@ export interface AppDataSnapshot {
   transactions: Transaction[];
   contacts: ArmyContact[];
   agents: AgentProfile[];
+  chatThreads?: Record<string, SavedChatMessage[]>;
   settings: AppSettings;
 }
