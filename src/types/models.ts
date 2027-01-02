@@ -218,6 +218,11 @@ export interface ModelPreset {
   freeTier: boolean;
   supportsVision?: boolean;
   supportsThinking?: boolean;
+  contextWindow: number;
+  maxOutputTokens: number;
+  dailyRequestLimit: number | null;
+  rpmLimit: number | null;
+  bestFor: string;
   note: string;
 }
 
@@ -230,6 +235,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     freeTier: true,
     supportsVision: true,
     supportsThinking: true,
+    contextWindow: 1_048_576,
+    maxOutputTokens: 16_384,
+    dailyRequestLimit: null,
+    rpmLimit: 40,
+    bestFor: 'Scanning receipts, screenshots, signs & huge 1M-token documents with vision + deep thinking.',
     note: '120B MoE Vision + Thinking · 1M context',
   },
   {
@@ -238,6 +248,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     provider: 'nvidia',
     freeTier: true,
     supportsThinking: true,
+    contextWindow: 131_072,
+    maxOutputTokens: 4_096,
+    dailyRequestLimit: null,
+    rpmLimit: 40,
+    bestFor: 'Instant low-latency replies, quick math/logic checks, and fast live voice turns.',
     note: 'Ultra-fast edge thinking model on NVIDIA NIM',
   },
   {
@@ -246,6 +261,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     provider: 'nvidia',
     freeTier: true,
     supportsThinking: true,
+    contextWindow: 262_144,
+    maxOutputTokens: 32_768,
+    dailyRequestLimit: null,
+    rpmLimit: 40,
+    bestFor: 'Hardest multi-step planning, deep financial audits, and complex strategy.',
     note: '550B flagship reasoning on NVIDIA NIM',
   },
   {
@@ -254,6 +274,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     provider: 'nvidia',
     freeTier: true,
     supportsThinking: true,
+    contextWindow: 262_144,
+    maxOutputTokens: 16_384,
+    dailyRequestLimit: null,
+    rpmLimit: 40,
+    bestFor: 'Rapid task breakdowns, quick checklists, and high-throughput parallel Crew runs.',
     note: 'Ultra-fast NVIDIA MoE model',
   },
   {
@@ -263,6 +288,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     freeTier: true,
     supportsVision: true,
     supportsThinking: true,
+    contextWindow: 131_072,
+    maxOutputTokens: 8_192,
+    dailyRequestLimit: null,
+    rpmLimit: 40,
+    bestFor: 'Fast everyday photo reading + quick reasoning without burning heavy quotas.',
     note: 'Compact multimodal reasoning',
   },
   {
@@ -271,6 +301,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     provider: 'nvidia',
     freeTier: true,
     supportsThinking: true,
+    contextWindow: 262_144,
+    maxOutputTokens: 16_384,
+    dailyRequestLimit: null,
+    rpmLimit: 40,
+    bestFor: 'Structured research, decision pros/cons, and long multi-turn coaching.',
     note: 'Moonshot Kimi K3.1 Pro on NVIDIA NIM',
   },
   {
@@ -278,6 +313,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'Laguna XS 2.1 (NIM)',
     provider: 'nvidia',
     freeTier: true,
+    contextWindow: 131_072,
+    maxOutputTokens: 8_192,
+    dailyRequestLimit: null,
+    rpmLimit: 40,
+    bestFor: 'Clean structured output, code snippets, and crisp technical steps.',
     note: 'Poolside Laguna on NVIDIA NIM',
   },
   {
@@ -285,6 +325,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'Step 5 Preview (NIM)',
     provider: 'nvidia',
     freeTier: true,
+    contextWindow: 131_072,
+    maxOutputTokens: 8_192,
+    dailyRequestLimit: null,
+    rpmLimit: 40,
+    bestFor: 'Creative brainstorming, meal ideas, and general writing.',
     note: 'StepFun Step 5 on NVIDIA NIM',
   },
 
@@ -295,6 +340,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     provider: 'omniroute',
     freeTier: true,
     supportsVision: true,
+    contextWindow: 262_144,
+    maxOutputTokens: 16_384,
+    dailyRequestLimit: null,
+    rpmLimit: null,
+    bestFor: 'All-purpose routing — automatically balances speed, quality, and remaining provider quota.',
     note: 'Balanced smart routing across all connected providers',
   },
   {
@@ -302,6 +352,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'OmniRoute Cheap',
     provider: 'omniroute',
     freeTier: true,
+    contextWindow: 131_072,
+    maxOutputTokens: 8_192,
+    dailyRequestLimit: null,
+    rpmLimit: null,
+    bestFor: 'Stretching $0 free tiers — stacks quotas across every connected free provider.',
     note: 'Prioritizes free & lowest-cost connected providers',
   },
   {
@@ -310,6 +365,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     provider: 'omniroute',
     freeTier: true,
     supportsVision: true,
+    contextWindow: 262_144,
+    maxOutputTokens: 16_384,
+    dailyRequestLimit: null,
+    rpmLimit: null,
+    bestFor: 'Complex questions where you want the strongest available model in your stack.',
     note: 'Quality-first routing across your OmniRoute stack',
   },
   {
@@ -317,6 +377,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'OmniRoute Fast',
     provider: 'omniroute',
     freeTier: true,
+    contextWindow: 131_072,
+    maxOutputTokens: 8_192,
+    dailyRequestLimit: null,
+    rpmLimit: null,
+    bestFor: 'Real-time Live Voice calls and instant one-liners with lowest latency.',
     note: 'Lowest-latency route for instant replies',
   },
   {
@@ -324,6 +389,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'OmniRoute Coding',
     provider: 'omniroute',
     freeTier: true,
+    contextWindow: 262_144,
+    maxOutputTokens: 16_384,
+    dailyRequestLimit: null,
+    rpmLimit: null,
+    bestFor: 'Structured JSON, scripts, spreadsheets, and technical troubleshooting.',
     note: 'Best connected model for code & structured tasks',
   },
   {
@@ -331,6 +401,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'OmniRoute Capacity',
     provider: 'omniroute',
     freeTier: true,
+    contextWindow: 131_072,
+    maxOutputTokens: 8_192,
+    dailyRequestLimit: null,
+    rpmLimit: null,
+    bestFor: 'Peak hours when main providers rate-limit — routes to highest spare capacity.',
     note: 'Picks provider with most remaining quota',
   },
 
@@ -341,6 +416,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     provider: 'gemini',
     freeTier: true,
     supportsVision: true,
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    dailyRequestLimit: 250,
+    rpmLimit: 10,
+    bestFor: 'Best daily driver on iPhone — huge 1M context, strong Hebrew/English, vision & fast voice.',
     note: 'Google everyday flagship (vision + free tier)',
   },
   {
@@ -349,6 +429,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     provider: 'gemini',
     freeTier: true,
     supportsVision: true,
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    dailyRequestLimit: 250,
+    rpmLimit: 10,
+    bestFor: 'Backup 1M-context workhorse when Gemini 3.8 hits per-minute limits.',
     note: 'Google Flash free tier',
   },
   {
@@ -357,6 +442,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     provider: 'gemini',
     freeTier: true,
     supportsVision: true,
+    contextWindow: 1_048_576,
+    maxOutputTokens: 32_768,
+    dailyRequestLimit: 1_000,
+    rpmLimit: 15,
+    bestFor: 'High-volume daily chatting & voice (~1,000 free req/day) with full 1M context.',
     note: 'Fastest Google free model',
   },
   {
@@ -364,6 +454,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'Gemini 3.1 Flash-Lite',
     provider: 'gemini',
     freeTier: true,
+    contextWindow: 1_048_576,
+    maxOutputTokens: 16_384,
+    dailyRequestLimit: 1_000,
+    rpmLimit: 15,
+    bestFor: 'Lightweight high-quota fallback for quick logging and short Q&A.',
     note: 'Lightweight Google free tier',
   },
   {
@@ -372,6 +467,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     provider: 'gemini',
     freeTier: true,
     supportsVision: true,
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    dailyRequestLimit: 100,
+    rpmLimit: 5,
+    bestFor: 'Save for deep analysis & tough problems — strongest Gemini free tier, tighter RPM.',
     note: 'Gemini 4 free-tier model',
   },
 
@@ -381,6 +481,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'GPT-OSS 120B (Free)',
     provider: 'groq',
     freeTier: true,
+    contextWindow: 131_072,
+    maxOutputTokens: 32_768,
+    dailyRequestLimit: 1_000,
+    rpmLimit: 30,
+    bestFor: 'Blazing-fast Live Voice conversations & smart daily planning (30 RPM / 1K req/day).',
     note: 'Ultra-fast 120B reasoning on Groq free tier',
   },
   {
@@ -388,6 +493,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'Qwen 3.8 27B (Free)',
     provider: 'groq',
     freeTier: true,
+    contextWindow: 131_072,
+    maxOutputTokens: 16_384,
+    dailyRequestLimit: 1_000,
+    rpmLimit: 30,
+    bestFor: 'Fast multilingual chat, checklists, and parallel Crew Dispatch workers.',
     note: 'Fast Qwen 3.8 on Groq free daily quota',
   },
   {
@@ -395,6 +505,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'GPT-OSS 20B (Free)',
     provider: 'groq',
     freeTier: true,
+    contextWindow: 131_072,
+    maxOutputTokens: 16_384,
+    dailyRequestLimit: 1_000,
+    rpmLimit: 30,
+    bestFor: 'Sub-second voice back-and-forth and instant simple tasks.',
     note: 'Instant lightweight model on Groq',
   },
 
@@ -404,6 +519,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'OpenRouter Auto-Free',
     provider: 'openrouter',
     freeTier: true,
+    contextWindow: 131_072,
+    maxOutputTokens: 8_192,
+    dailyRequestLimit: 50,
+    rpmLimit: 20,
+    bestFor: 'Zero-config $0 fallback — shares the 50/day free OpenRouter pool (1,000/day w/ $10 credit).',
     note: 'Auto-picks an active $0 model',
   },
   {
@@ -413,6 +533,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     freeTier: true,
     supportsVision: true,
     supportsThinking: true,
+    contextWindow: 1_048_576,
+    maxOutputTokens: 16_384,
+    dailyRequestLimit: 50,
+    rpmLimit: 20,
+    bestFor: 'Browser-ready Vision + 1M context receipts/photo scanner with zero CORS proxy needed.',
     note: 'Same 120B Vision + Thinking model · CORS-ready',
   },
   {
@@ -421,6 +546,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     provider: 'openrouter',
     freeTier: true,
     supportsVision: true,
+    contextWindow: 131_072,
+    maxOutputTokens: 8_192,
+    dailyRequestLimit: 50,
+    rpmLimit: 20,
+    bestFor: 'Clean everyday writing, meal prep, and shopping lists (shares 50/day OpenRouter free pool).',
     note: 'Strong everyday open model (OmniRoute audited)',
   },
   {
@@ -428,6 +558,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'Gemma 4 26B A4B (Free)',
     provider: 'openrouter',
     freeTier: true,
+    contextWindow: 131_072,
+    maxOutputTokens: 8_192,
+    dailyRequestLimit: 50,
+    rpmLimit: 20,
+    bestFor: 'Fast MoE responses for quick summaries and daily tasks.',
     note: 'Fast MoE Gemma 4 (free)',
   },
   {
@@ -436,6 +571,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     provider: 'openrouter',
     freeTier: true,
     supportsThinking: true,
+    contextWindow: 262_144,
+    maxOutputTokens: 16_384,
+    dailyRequestLimit: 50,
+    rpmLimit: 20,
+    bestFor: 'Heavy-duty reasoning & big life/finance decisions — save your 50/day free calls for tough prompts.',
     note: 'Flagship 550B MoE reasoning (free)',
   },
   {
@@ -443,6 +583,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'Nemotron 3.5 Lightning (Free)',
     provider: 'openrouter',
     freeTier: true,
+    contextWindow: 262_144,
+    maxOutputTokens: 16_384,
+    dailyRequestLimit: 50,
+    rpmLimit: 20,
+    bestFor: 'Fast task planning and parallel Crew workers.',
     note: 'Ultra-fast NVIDIA free model',
   },
   {
@@ -452,6 +597,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     freeTier: true,
     supportsVision: true,
     supportsThinking: true,
+    contextWindow: 131_072,
+    maxOutputTokens: 8_192,
+    dailyRequestLimit: 50,
+    rpmLimit: 20,
+    bestFor: 'Compact multimodal reasoning on images and quick checks.',
     note: 'Compact fast reasoning (free)',
   },
   {
@@ -459,6 +609,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'ERNIE 5.5 Flash (Free)',
     provider: 'openrouter',
     freeTier: true,
+    contextWindow: 131_072,
+    maxOutputTokens: 8_192,
+    dailyRequestLimit: 50,
+    rpmLimit: 20,
+    bestFor: 'Fast structured comparisons and planning.',
     note: 'Fast planning & analysis (free)',
   },
   {
@@ -466,6 +621,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'Recursive Flint (Free)',
     provider: 'openrouter',
     freeTier: true,
+    contextWindow: 131_072,
+    maxOutputTokens: 8_192,
+    dailyRequestLimit: 50,
+    rpmLimit: 20,
+    bestFor: 'Alternative reasoning perspective during parallel Dispatch.',
     note: 'OmniRoute audited free reasoning model',
   },
   {
@@ -473,6 +633,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'Particle-1 (Free)',
     provider: 'openrouter',
     freeTier: true,
+    contextWindow: 131_072,
+    maxOutputTokens: 8_192,
+    dailyRequestLimit: 50,
+    rpmLimit: 20,
+    bestFor: 'Lightweight second opinion in multi-agent Dispatch.',
     note: 'OmniRoute audited free model',
   },
   {
@@ -481,6 +646,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     provider: 'openrouter',
     freeTier: false,
     supportsVision: true,
+    contextWindow: 262_144,
+    maxOutputTokens: 16_384,
+    dailyRequestLimit: null,
+    rpmLimit: 60,
+    bestFor: 'Deep research & agentic planning (retiring Jan 26, 2027 — switch to Kimi K3 or K3.1 Pro).',
     note: 'OpenRouter (retiring Jan 26, 2027)',
   },
   {
@@ -489,6 +659,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     provider: 'openrouter',
     freeTier: false,
     supportsVision: true,
+    contextWindow: 1_048_576,
+    maxOutputTokens: 32_768,
+    dailyRequestLimit: null,
+    rpmLimit: 60,
+    bestFor: 'Long 1M-context strategy, vision analysis, and deep synthesis.',
     note: 'Moonshot K2.5 successor · 1M context',
   },
 
@@ -498,6 +673,11 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'GPT-OSS 120B (SambaNova/Cerebras)',
     provider: 'custom',
     freeTier: true,
+    contextWindow: 131_072,
+    maxOutputTokens: 16_384,
+    dailyRequestLimit: 1_000,
+    rpmLimit: 30,
+    bestFor: 'High-speed reasoning via SambaNova or Cerebras custom endpoint.',
     note: 'SambaNova or Cerebras free tier',
   },
   {
@@ -505,9 +685,86 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
     label: 'Kilo Auto Free',
     provider: 'custom',
     freeTier: true,
+    contextWindow: 131_072,
+    maxOutputTokens: 8_192,
+    dailyRequestLimit: null,
+    rpmLimit: 20,
+    bestFor: 'Free auto-routing via Kilo Gateway.',
     note: 'Kilo Gateway free auto-router',
   },
 ] as const;
+
+export function getModelWindowSpec(
+  modelId: string,
+  provider?: AIProviderId,
+): ModelPreset {
+  const exact = MODEL_PRESETS.find(
+    (m) => m.id === modelId && (!provider || m.provider === provider),
+  );
+  if (exact) return exact;
+  const byId = MODEL_PRESETS.find((m) => m.id === modelId);
+  if (byId) return byId;
+  const resolvedProvider: AIProviderId =
+    provider ??
+    (modelId.startsWith('gemini')
+      ? 'gemini'
+      : modelId.includes(':free') || modelId === 'openrouter/free'
+        ? 'openrouter'
+        : modelId.startsWith('auto')
+          ? 'omniroute'
+          : 'custom');
+  return {
+    id: modelId,
+    label: modelId,
+    provider: resolvedProvider,
+    freeTier:
+      resolvedProvider === 'gemini' ||
+      resolvedProvider === 'groq' ||
+      resolvedProvider === 'nvidia' ||
+      resolvedProvider === 'omniroute' ||
+      modelId.includes(':free'),
+    contextWindow: resolvedProvider === 'gemini' ? 1_048_576 : 131_072,
+    maxOutputTokens: 16_384,
+    dailyRequestLimit:
+      resolvedProvider === 'openrouter' && modelId.includes(':free')
+        ? 50
+        : resolvedProvider === 'groq'
+          ? 1_000
+          : resolvedProvider === 'gemini'
+            ? 250
+            : null,
+    rpmLimit:
+      resolvedProvider === 'groq'
+        ? 30
+        : resolvedProvider === 'nvidia'
+          ? 40
+          : resolvedProvider === 'openrouter'
+            ? 20
+            : 15,
+    bestFor: 'Custom or gateway-synced model — monitor live token fill & response latency below.',
+    note: 'Custom / synced model',
+  };
+}
+
+export interface ModelUsageStats {
+  modelId: string;
+  provider: AIProviderId;
+  dayKey: string; // YYYY-MM-DD
+  requestsToday: number;
+  requestsTotal: number;
+  inputTokensToday: number;
+  outputTokensToday: number;
+  totalTokensAllTime: number;
+  lastPromptTokens: number;
+  lastCompletionTokens: number;
+  lastLatencyMs: number;
+  lastUsedAt: string;
+  rateLimitRequests?: number;
+  rateLimitRemainingRequests?: number;
+  rateLimitResetRequests?: string;
+  rateLimitTokens?: number;
+  rateLimitRemainingTokens?: number;
+}
 
 export type AgentToolScope = 'finance' | 'shopping' | 'todos' | 'crm';
 
@@ -550,6 +807,7 @@ export interface AppSettings {
   openOnAssistant: boolean;
   voiceLang: VoiceLang;
   voiceAutoSpeak: boolean;
+  preferredVoiceName: string;
   navPosition: NavPosition;
   compactDensity: boolean;
   showCheckedItems: boolean;
@@ -578,5 +836,6 @@ export interface AppDataSnapshot {
   contacts: ArmyContact[];
   agents: AgentProfile[];
   chatThreads?: Record<string, SavedChatMessage[]>;
+  modelUsage?: Record<string, ModelUsageStats>;
   settings: AppSettings;
 }

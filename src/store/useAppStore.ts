@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import type {
+  AIProviderId,
   AgentProfile,
   AppDataSnapshot,
   AppSettings,
   ArmyContact,
   ContactInteraction,
+  ModelUsageStats,
   SavedChatMessage,
   ShoppingCategory,
   ShoppingItem,
@@ -27,6 +29,7 @@ interface PersistedState {
   contacts: ArmyContact[];
   agents: AgentProfile[];
   chatThreads: Record<string, SavedChatMessage[]>;
+  modelUsage: Record<string, ModelUsageStats>;
   settings: AppSettings;
 }
 
@@ -528,12 +531,14 @@ function createInitialState(): PersistedState {
       },
     ],
     chatThreads: {},
+    modelUsage: {},
     settings: {
       theme: 'system',
       defaultModule: 'shopping',
       openOnAssistant: true,
       voiceLang: 'en-US',
       voiceAutoSpeak: false,
+      preferredVoiceName: '',
       navPosition: 'auto',
       compactDensity: false,
       showCheckedItems: true,
@@ -581,6 +586,10 @@ function loadState(): PersistedState {
       chatThreads:
         parsed.chatThreads && typeof parsed.chatThreads === 'object'
           ? parsed.chatThreads
+          : {},
+      modelUsage:
+        parsed.modelUsage && typeof parsed.modelUsage === 'object'
+          ? parsed.modelUsage
           : {},
       settings: { ...fallback.settings, ...(parsed.settings ?? {}) },
     };
@@ -1095,6 +1104,67 @@ export function useAppStore() {
     setState((prev) => ({ ...prev, chatThreads: {} }));
   }, []);
 
+  // --- Model Usage Window Tracking ---
+  const recordModelUsage = useCallback(
+    (entry: {
+      provider: AIProviderId;
+      modelId: string;
+      promptTokens: number;
+      completionTokens: number;
+      latencyMs: number;
+      rateLimitRequests?: number;
+      rateLimitRemainingRequests?: number;
+      rateLimitResetRequests?: string;
+      rateLimitTokens?: number;
+      rateLimitRemainingTokens?: number;
+    }) => {
+      const todayKey = offsetDate(0);
+      const key = `${entry.provider}::${entry.modelId}`;
+      const pTok = Math.max(0, Math.round(entry.promptTokens));
+      const cTok = Math.max(0, Math.round(entry.completionTokens));
+      const nowIso = new Date().toISOString();
+
+      setState((prev) => {
+        const cur = prev.modelUsage[key];
+        const sameDay = cur?.dayKey === todayKey;
+        const nextStat: ModelUsageStats = {
+          modelId: entry.modelId,
+          provider: entry.provider,
+          dayKey: todayKey,
+          requestsToday: (sameDay ? cur.requestsToday : 0) + 1,
+          requestsTotal: (cur?.requestsTotal ?? 0) + 1,
+          inputTokensToday: (sameDay ? cur.inputTokensToday : 0) + pTok,
+          outputTokensToday: (sameDay ? cur.outputTokensToday : 0) + cTok,
+          totalTokensAllTime: (cur?.totalTokensAllTime ?? 0) + pTok + cTok,
+          lastPromptTokens: pTok,
+          lastCompletionTokens: cTok,
+          lastLatencyMs: Math.max(0, Math.round(entry.latencyMs)),
+          lastUsedAt: nowIso,
+          rateLimitRequests: entry.rateLimitRequests ?? cur?.rateLimitRequests,
+          rateLimitRemainingRequests:
+            entry.rateLimitRemainingRequests ?? cur?.rateLimitRemainingRequests,
+          rateLimitResetRequests:
+            entry.rateLimitResetRequests ?? cur?.rateLimitResetRequests,
+          rateLimitTokens: entry.rateLimitTokens ?? cur?.rateLimitTokens,
+          rateLimitRemainingTokens:
+            entry.rateLimitRemainingTokens ?? cur?.rateLimitRemainingTokens,
+        };
+        return {
+          ...prev,
+          modelUsage: {
+            ...prev.modelUsage,
+            [key]: nextStat,
+          },
+        };
+      });
+    },
+    [],
+  );
+
+  const resetModelUsage = useCallback(() => {
+    setState((prev) => ({ ...prev, modelUsage: {} }));
+  }, []);
+
   // --- Settings & Data Portability ---
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
     setState((prev) => ({
@@ -1114,6 +1184,7 @@ export function useAppStore() {
       contacts: state.contacts,
       agents: state.agents,
       chatThreads: state.chatThreads,
+      modelUsage: state.modelUsage,
       settings: state.settings,
     };
   }, [state]);
@@ -1142,6 +1213,10 @@ export function useAppStore() {
           parsed.chatThreads && typeof parsed.chatThreads === 'object'
             ? parsed.chatThreads
             : prev.chatThreads,
+        modelUsage:
+          parsed.modelUsage && typeof parsed.modelUsage === 'object'
+            ? parsed.modelUsage
+            : prev.modelUsage,
         settings: { ...prev.settings, ...(parsed.settings ?? {}) },
       }));
       return { ok: true, message: 'Backup restored successfully.' };
@@ -1170,6 +1245,7 @@ export function useAppStore() {
     contacts: state.contacts,
     agents: state.agents,
     chatThreads: state.chatThreads,
+    modelUsage: state.modelUsage,
     settings: state.settings,
     addShoppingList,
     deleteShoppingList,
@@ -1201,6 +1277,8 @@ export function useAppStore() {
     appendChatMessage,
     clearChatThread,
     clearAllChatThreads,
+    recordModelUsage,
+    resetModelUsage,
     updateSettings,
     exportSnapshot,
     importSnapshot,

@@ -14,6 +14,7 @@ import {
   ChevronDown,
   ChevronRight,
   Cpu,
+  Gauge,
   ImagePlus,
   MessageSquare,
   Mic,
@@ -23,6 +24,7 @@ import {
   PhoneOff,
   Play,
   Plus,
+  RefreshCw,
   Send,
   Square,
   Trash2,
@@ -39,12 +41,16 @@ import {
 import { FONT_MONO, FONT_SANS, RADII } from '../theme/tokens';
 import {
   MODEL_PRESETS,
+  getModelWindowSpec,
   type AIProviderId,
   type AgentProfile,
   type AgentToolScope,
   type AppModuleId,
+  type ModelPreset,
 } from '../types/models';
 import {
+  estimateThreadContextTokens,
+  resolveAutoTarget,
   runAgentMission,
   runAssistantCommand,
   type AssistantActionLink,
@@ -52,6 +58,8 @@ import {
 } from '../utils/assistantEngine';
 import {
   createStreamingSpeaker,
+  getActiveVoiceSummary,
+  listAvailableVoices,
   speakText,
   startVoiceRecognition,
   stopSpeaking,
@@ -60,6 +68,32 @@ import {
   type StreamingSpeaker,
   type VoiceSession,
 } from '../utils/voiceEngine';
+
+function formatCompactTokens(n: number): string {
+  if (n >= 1_000_000) {
+    const m = n / 1_000_000;
+    return `${m % 1 === 0 ? m.toFixed(0) : m.toFixed(1)}M`;
+  }
+  if (n >= 1_000) {
+    const k = n / 1_000;
+    return `${k >= 100 || k % 1 === 0 ? Math.round(k) : k.toFixed(1)}K`;
+  }
+  return String(Math.max(0, Math.round(n)));
+}
+
+function formatCallDuration(totalSec: number): string {
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function getTodayDateKey(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
 
 function compressImageFile(file: File, maxDim = 1280): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -98,8 +132,15 @@ interface AssistantDrawerProps {
   onNavigateModule: (mod: AppModuleId) => void;
 }
 
-type DrawerTab = 'chat' | 'crew' | 'dispatch';
+type DrawerTab = 'chat' | 'crew' | 'dispatch' | 'usage';
 type LiveCallPhase = 'listening' | 'thinking' | 'speaking' | 'paused';
+
+interface LiveCallEntry {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  agentName?: string;
+}
 
 interface DispatchCardState {
   agentId: string;
@@ -128,6 +169,15 @@ const ALL_SCOPES: ReadonlyArray<{ id: AgentToolScope; label: string }> = [
   { id: 'crm', label: 'CRM' },
 ];
 
+const PROVIDER_LABELS: Record<AIProviderId, string> = {
+  nvidia: 'NVIDIA NIM',
+  omniroute: 'OmniRoute',
+  gemini: 'Gemini',
+  groq: 'Groq',
+  openrouter: 'OpenRouter',
+  custom: 'Custom',
+};
+
 export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
   open,
   onClose,
@@ -137,6 +187,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
 }) => {
   const { theme } = useTheme();
   const [tab, setTab] = useState<DrawerTab>('chat');
+  const [usageFilter, setUsageFilter] = useState<'active' | 'all'>('active');
 
   // --- Chat tab state ---
   const [selectedAgentId, setSelectedAgentId] = useState<string>('auto');
@@ -161,8 +212,12 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
   const [liveMuted, setLiveMuted] = useState(false);
   const [liveUserCaption, setLiveUserCaption] = useState('');
   const [liveAiCaption, setLiveAiCaption] = useState('');
+  const [liveCallLog, setLiveCallLog] = useState<LiveCallEntry[]>([]);
   const [liveLinks, setLiveLinks] = useState<AssistantActionLink[]>([]);
   const [liveTurnCount, setLiveTurnCount] = useState(0);
+  const [liveCallSeconds, setLiveCallSeconds] = useState(0);
+  const [waveTick, setWaveTick] = useState(0);
+  const [liveNeedsTapPrompt, setLiveNeedsTapPrompt] = useState(false);
 
   // --- Crew Trainer state ---
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
@@ -187,6 +242,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
   const [dispatchResults, setDispatchResults] = useState<DispatchCardState[]>([]);
 
   const scrollRef = useRef<{ scrollToEnd?: (opts?: { animated?: boolean }) => void } | null>(null);
+  const liveCaptionsScrollRef = useRef<{ scrollToEnd?: (opts?: { animated?: boolean }) => void } | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const voiceSessionRef = useRef<VoiceSession | null>(null);
   const streamingSpeakerRef = useRef<StreamingSpeaker | null>(null);
@@ -214,6 +270,39 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
     latestThreadRef.current = savedThread;
   }, [savedThread]);
 
+  const activeTarget = useMemo(() => {
+    if (activeChatAgent) {
+      return {
+        provider: activeChatAgent.provider,
+        modelId: activeChatAgent.modelId,
+      };
+    }
+    return resolveAutoTarget(store);
+  }, [
+    activeChatAgent,
+    store.settings.omniRouteBaseUrl,
+    store.settings.geminiApiKey,
+    store.settings.groqApiKey,
+    store.settings.openRouterApiKey,
+    store.settings.nvidiaApiKey,
+  ]);
+
+  const activeModelSpec = useMemo(
+    () => getModelWindowSpec(activeTarget.modelId, activeTarget.provider),
+    [activeTarget.modelId, activeTarget.provider],
+  );
+
+  const activeThreadTokens = useMemo(
+    () =>
+      estimateThreadContextTokens(
+        store,
+        activeChatAgent,
+        savedThread,
+        input,
+      ),
+    [store, activeChatAgent, savedThread, input],
+  );
+
   const messages: AssistantMessage[] = useMemo(() => {
     if (savedThread.length > 0) return savedThread;
     return [
@@ -233,6 +322,38 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
   useEffect(() => {
     warmVoices();
   }, []);
+
+  // Live Call duration timer (ticks every 1s while call is active)
+  useEffect(() => {
+    if (!liveCallOpen) {
+      setLiveCallSeconds(0);
+      return;
+    }
+    const timer = setInterval(() => {
+      setLiveCallSeconds((s) => s + 1);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [liveCallOpen]);
+
+  // Lightweight acoustic waveform tick when listening or speaking
+  useEffect(() => {
+    if (!liveCallOpen || (livePhase !== 'listening' && livePhase !== 'speaking')) {
+      return;
+    }
+    const wave = setInterval(() => {
+      setWaveTick((t) => (t + 1) % 1000);
+    }, 140);
+    return () => clearInterval(wave);
+  }, [liveCallOpen, livePhase]);
+
+  // Auto-scroll live call rolling transcript
+  useEffect(() => {
+    if (!liveCallOpen) return;
+    const t = setTimeout(() => {
+      liveCaptionsScrollRef.current?.scrollToEnd?.({ animated: true });
+    }, 50);
+    return () => clearTimeout(t);
+  }, [liveCallOpen, liveCallLog.length, liveUserCaption, liveAiCaption]);
 
   const stopAllAudioAndMic = () => {
     if (liveResumeTimerRef.current) {
@@ -279,6 +400,8 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
 
   const voiceLang = store.settings.voiceLang ?? 'en-US';
   const voiceAutoSpeak = store.settings.voiceAutoSpeak ?? false;
+  const preferredVoiceName = store.settings.preferredVoiceName ?? '';
+  const todayKey = getTodayDateKey();
 
   const connectedProviders: string[] = [];
   if (store.settings.nvidiaApiKey?.trim()) connectedProviders.push('NVIDIA');
@@ -308,9 +431,14 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
       return;
     }
     setSpeakingMsgId(msgId);
-    const ok = speakText(text, voiceLang, () => {
-      setSpeakingMsgId((cur) => (cur === msgId ? null : cur));
-    });
+    const ok = speakText(
+      text,
+      voiceLang,
+      () => {
+        setSpeakingMsgId((cur) => (cur === msgId ? null : cur));
+      },
+      preferredVoiceName,
+    );
     if (!ok) setSpeakingMsgId(null);
   };
 
@@ -325,6 +453,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
       unlockSpeech();
       streamingSpeakerRef.current?.stop();
       streamSpeaker = createStreamingSpeaker(voiceLang, {
+        preferredVoiceName,
         onDone: () => setSpeakingMsgId(null),
       });
       streamingSpeakerRef.current = streamSpeaker;
@@ -390,7 +519,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
   };
 
   // --- Real-Time Live Voice Call Loop ---
-  const startLiveListening = () => {
+  const startLiveListening = (isAutoResume = false) => {
     if (!liveCallActiveRef.current || liveMutedRef.current) {
       setLivePhase('paused');
       return;
@@ -403,12 +532,13 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
     streamingSpeakerRef.current = null;
     stopSpeaking();
     setVoiceError(null);
+    setLiveNeedsTapPrompt(false);
     setLiveUserCaption('');
     setLivePhase('listening');
 
     const session = startVoiceRecognition({
       lang: voiceLang,
-      silenceMs: 1450,
+      silenceMs: 1950,
       onInterim: (transcript) => {
         setLiveUserCaption(transcript);
       },
@@ -418,19 +548,28 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
         if (!liveCallActiveRef.current) return;
         void runLiveVoiceTurn(transcript);
       },
-      onNoSpeech: () => {
+      onNoSpeech: (instantStop) => {
         voiceSessionRef.current = null;
         setListening(false);
         if (liveCallActiveRef.current) {
           setLivePhase('paused');
+          if (isAutoResume || instantStop) {
+            setLiveNeedsTapPrompt(true);
+          }
         }
       },
-      onError: (errMsg) => {
+      onError: (errMsg, isAutoBlocked) => {
         voiceSessionRef.current = null;
         setListening(false);
-        setVoiceError(errMsg);
         if (liveCallActiveRef.current) {
           setLivePhase('paused');
+          if (isAutoResume && isAutoBlocked) {
+            // iOS Safari requires a gentle tap to reopen the mic after audio playback — no red error!
+            setLiveNeedsTapPrompt(true);
+            setVoiceError(null);
+          } else {
+            setVoiceError(errMsg);
+          }
         }
       },
       onEnd: () => {
@@ -443,6 +582,10 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
       setListening(true);
     } else {
       setLivePhase('paused');
+      if (isAutoResume) {
+        setLiveNeedsTapPrompt(true);
+        setVoiceError(null);
+      }
     }
   };
 
@@ -462,9 +605,14 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
     latestThreadRef.current = [...historySnapshot, userMsg];
     store.appendChatMessage(threadId, userMsg);
 
-    setLiveUserCaption(trimmed);
+    setLiveCallLog((prev) => [
+      ...prev.slice(-10),
+      { id: userMsg.id, role: 'user', text: trimmed },
+    ]);
+    setLiveUserCaption('');
     setLiveAiCaption('');
     setLiveLinks([]);
+    setLiveNeedsTapPrompt(false);
     setLivePhase('thinking');
     setBusy(true);
 
@@ -476,15 +624,16 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
         setLivePhase('paused');
         return;
       }
-      // Give iOS Safari AVAudioSession 360ms to transition cleanly from speaker back to mic
+      // Give iOS Safari AVAudioSession 450ms to hand audio cleanly from speaker back to mic
       liveResumeTimerRef.current = setTimeout(() => {
         if (liveCallActiveRef.current && !liveMutedRef.current) {
-          startLiveListening();
+          startLiveListening(true);
         }
-      }, 360);
+      }, 450);
     };
 
     const speaker = createStreamingSpeaker(voiceLang, {
+      preferredVoiceName,
       onFirstSpeak: () => {
         if (liveCallActiveRef.current) {
           setLivePhase('speaking');
@@ -533,7 +682,16 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
       latestThreadRef.current = [...latestThreadRef.current, replyMsg];
       store.appendChatMessage(threadId, replyMsg);
 
-      setLiveAiCaption(result.text);
+      setLiveCallLog((prev) => [
+        ...prev.slice(-10),
+        {
+          id: replyId,
+          role: 'assistant',
+          text: result.text,
+          agentName: result.agentName ?? activeChatAgent?.name ?? 'Assistant',
+        },
+      ]);
+      setLiveAiCaption('');
       setLiveLinks(result.links ?? []);
       setLiveTurnCount((n) => n + 1);
       setLivePhase('speaking');
@@ -550,15 +708,24 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
     liveMutedRef.current = false;
     setLiveMuted(false);
     setLiveCallOpen(true);
+    setLiveTurnCount(0);
+    setLiveCallSeconds(0);
+    setLiveNeedsTapPrompt(false);
     setLiveUserCaption('');
-    setLiveAiCaption(
-      activeChatAgent
-        ? `${activeChatAgent.name} is listening — talk naturally.`
-        : 'I’m listening — talk to me like a real conversation.',
-    );
+    setLiveAiCaption('');
+    setLiveCallLog([
+      {
+        id: `intro_${Date.now()}`,
+        role: 'assistant',
+        agentName: activeChatAgent ? activeChatAgent.name : 'Assistant',
+        text: activeChatAgent
+          ? `Good to hear from you. ${activeChatAgent.name} is on the line — go ahead whenever you’re ready.`
+          : 'All systems online. Go ahead — talk naturally and I’ll respond right away.',
+      },
+    ]);
     setLiveLinks([]);
     setVoiceError(null);
-    startLiveListening();
+    startLiveListening(false);
   };
 
   const handleEndLiveCall = () => {
@@ -567,6 +734,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
     setLiveMuted(false);
     setLiveCallOpen(false);
     setLivePhase('paused');
+    setLiveNeedsTapPrompt(false);
     stopAllAudioAndMic();
   };
 
@@ -578,7 +746,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
       stopSpeaking();
       liveMutedRef.current = false;
       setLiveMuted(false);
-      startLiveListening();
+      startLiveListening(false);
       return;
     }
     if (livePhase === 'listening') {
@@ -590,7 +758,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
       unlockSpeech();
       liveMutedRef.current = false;
       setLiveMuted(false);
-      startLiveListening();
+      startLiveListening(false);
     }
   };
 
@@ -611,7 +779,33 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
       }
     } else if (livePhase === 'paused') {
       unlockSpeech();
-      startLiveListening();
+      startLiveListening(false);
+    }
+  };
+
+  const handleCycleLiveAgent = () => {
+    const ids = ['auto', ...store.agents.map((a) => a.id)];
+    const curIdx = ids.indexOf(selectedAgentId);
+    const nextId = ids[(curIdx + 1) % ids.length] ?? 'auto';
+    setSelectedAgentId(nextId);
+  };
+
+  const handleCycleBritishVoice = () => {
+    const options = listAvailableVoices().filter((v) =>
+      v.lang.toLowerCase().startsWith('en'),
+    );
+    const names = ['', ...options.map((v) => v.name)];
+    const curIdx = names.indexOf(preferredVoiceName);
+    const nextName = names[(curIdx + 1) % names.length] ?? '';
+    store.updateSettings({ preferredVoiceName: nextName });
+    if (livePhase === 'paused' || !liveCallOpen) {
+      unlockSpeech();
+      speakText(
+        'Right away. Ready whenever you are.',
+        'en-US',
+        undefined,
+        nextName,
+      );
     }
   };
 
@@ -819,6 +1013,119 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
     );
 
     setDispatching(false);
+  };
+
+  // --- Model Usage Window Computations ---
+  const activeUsageKey = `${activeTarget.provider}::${activeTarget.modelId}`;
+  const activeUsageStat = store.modelUsage[activeUsageKey];
+  const activeRequestsToday =
+    activeUsageStat?.dayKey === todayKey ? activeUsageStat.requestsToday : 0;
+  const activeContextPct = Math.min(
+    100,
+    Math.round((activeThreadTokens / Math.max(1, activeModelSpec.contextWindow)) * 1000) / 10,
+  );
+
+  const usageSummary = (() => {
+    let callsToday = 0;
+    let tokensToday = 0;
+    for (const stat of Object.values(store.modelUsage)) {
+      if (stat.dayKey === todayKey) {
+        callsToday += stat.requestsToday;
+        tokensToday += stat.inputTokensToday + stat.outputTokensToday;
+      }
+    }
+    return { callsToday, tokensToday };
+  })();
+
+  const usageCatalog: Array<{
+    key: string;
+    spec: ModelPreset;
+    assignedAgentName?: string;
+    isActiveChat: boolean;
+  }> = (() => {
+    const seen = new Set<string>();
+    const items: Array<{
+      key: string;
+      spec: ModelPreset;
+      assignedAgentName?: string;
+      isActiveChat: boolean;
+    }> = [];
+
+    const addItem = (provider: AIProviderId, modelId: string) => {
+      const key = `${provider}::${modelId}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      const spec = getModelWindowSpec(modelId, provider);
+      const assigned = store.agents.find(
+        (a) => a.provider === provider && a.modelId === modelId,
+      );
+      items.push({
+        key,
+        spec,
+        assignedAgentName: assigned?.name,
+        isActiveChat: key === activeUsageKey,
+      });
+    };
+
+    // 1. Active chat model & all assigned Crew models first
+    addItem(activeTarget.provider, activeTarget.modelId);
+    for (const ag of store.agents) {
+      addItem(ag.provider, ag.modelId);
+    }
+    // 2. Any model with recorded usage history
+    for (const stat of Object.values(store.modelUsage)) {
+      addItem(stat.provider, stat.modelId);
+    }
+    // 3. Full preset catalog
+    for (const preset of MODEL_PRESETS) {
+      addItem(preset.provider, preset.id);
+    }
+
+    const filtered =
+      usageFilter === 'all'
+        ? items
+        : items.filter((item) => {
+            const st = store.modelUsage[item.key];
+            return (
+              item.isActiveChat ||
+              Boolean(item.assignedAgentName) ||
+              (st?.requestsTotal ?? 0) > 0
+            );
+          });
+
+    return filtered.sort((a, b) => {
+      if (a.isActiveChat !== b.isActiveChat) return a.isActiveChat ? -1 : 1;
+      const sa = store.modelUsage[a.key]?.requestsToday ?? 0;
+      const sb = store.modelUsage[b.key]?.requestsToday ?? 0;
+      if (sa !== sb) return sb - sa;
+      if (Boolean(a.assignedAgentName) !== Boolean(b.assignedAgentName)) {
+        return a.assignedAgentName ? -1 : 1;
+      }
+      return 0;
+    });
+  })();
+
+  const handleUseModelFromUsage = (spec: ModelPreset) => {
+    const existing = store.agents.find(
+      (a) => a.provider === spec.provider && a.modelId === spec.id,
+    );
+    if (existing) {
+      setSelectedAgentId(existing.id);
+      setTab('chat');
+      return;
+    }
+    setEditingAgentId(null);
+    setCreatingAgent(true);
+    setDraftName(spec.label.replace(/\s*\(.*?\)\s*/g, '').slice(0, 24));
+    setDraftRole(spec.bestFor.slice(0, 56));
+    setDraftProvider(spec.provider);
+    setDraftModelId(spec.id);
+    setDraftPrompt(
+      `You are a specialist assistant powered by ${spec.label}. ${spec.bestFor}`,
+    );
+    setDraftScopes(['finance', 'shopping', 'todos', 'crm']);
+    setNewRuleText('');
+    setTab('crew');
   };
 
   const rightRailOffset = layout.railEdge === 'right' ? layout.railWidth : 0;
@@ -1414,70 +1721,117 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
             nativeID="live-voice-call-panel"
             style={[styles.liveCallStage, { backgroundColor: theme.bg }]}
           >
-            {/* Active Agent & Status */}
+            {/* Active Agent, Timer, Status & In-Call Quick Switchers */}
             <View style={styles.liveCallTopMeta}>
-              <Text style={[styles.liveAgentTitle, { color: theme.ink }]}>
-                {activeChatAgent ? activeChatAgent.name : 'LifeApp Assistant'}
-              </Text>
-              <View
-                style={[
-                  styles.liveStatusPill,
-                  {
-                    backgroundColor:
-                      livePhase === 'listening'
-                        ? theme.amberSoft
-                        : livePhase === 'speaking'
-                          ? theme.accentSoft
-                          : theme.surfaceSubtle,
-                    borderColor:
-                      livePhase === 'listening'
-                        ? theme.amber
-                        : livePhase === 'speaking'
-                          ? theme.accent
-                          : theme.border,
-                  },
-                ]}
-              >
+              <View style={styles.liveCallTitleRow}>
+                <Pressable
+                  nativeID="live-call-switch-agent-btn"
+                  accessibilityRole="button"
+                  accessibilityLabel="Switch active agent during call"
+                  onPress={handleCycleLiveAgent}
+                  style={({ pressed }) => [
+                    styles.liveAgentPill,
+                    {
+                      backgroundColor: theme.surface,
+                      borderColor: theme.border,
+                      opacity: pressed ? 0.78 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.liveAgentTitle, { color: theme.ink }]}>
+                    {activeChatAgent ? activeChatAgent.name : 'LifeApp Assistant'}
+                  </Text>
+                  <RefreshCw size={12} color={theme.inkMuted} strokeWidth={2} />
+                </Pressable>
+                <Text style={[styles.liveTimerMono, { color: theme.inkMuted }]}>
+                  {formatCallDuration(liveCallSeconds)}
+                </Text>
+              </View>
+
+              <View style={styles.liveMetaBadgesRow}>
                 <View
                   style={[
-                    styles.voiceDot,
+                    styles.liveStatusPill,
                     {
                       backgroundColor:
+                        livePhase === 'listening'
+                          ? theme.amberSoft
+                          : livePhase === 'speaking'
+                            ? theme.accentSoft
+                            : theme.surfaceSubtle,
+                      borderColor:
                         livePhase === 'listening'
                           ? theme.amber
                           : livePhase === 'speaking'
                             ? theme.accent
-                            : theme.inkMuted,
-                    },
-                  ]}
-                />
-                <Text
-                  style={[
-                    styles.liveStatusText,
-                    {
-                      color:
-                        livePhase === 'listening'
-                          ? theme.amberText
-                          : livePhase === 'speaking'
-                            ? theme.accentText
-                            : theme.inkSecondary,
+                            : theme.border,
                     },
                   ]}
                 >
-                  {livePhase === 'listening'
-                    ? 'LISTENING'
-                    : livePhase === 'thinking'
-                      ? 'THINKING'
-                      : livePhase === 'speaking'
-                        ? 'SPEAKING'
-                        : liveMuted
-                          ? 'MUTED'
-                          : 'READY'}
-                </Text>
+                  <View
+                    style={[
+                      styles.voiceDot,
+                      {
+                        backgroundColor:
+                          livePhase === 'listening'
+                            ? theme.amber
+                            : livePhase === 'speaking'
+                              ? theme.accent
+                              : theme.inkMuted,
+                      },
+                    ]}
+                  />
+                  <Text
+                    style={[
+                      styles.liveStatusText,
+                      {
+                        color:
+                          livePhase === 'listening'
+                            ? theme.amberText
+                            : livePhase === 'speaking'
+                              ? theme.accentText
+                              : theme.inkSecondary,
+                      },
+                    ]}
+                  >
+                    {livePhase === 'listening'
+                      ? 'LISTENING'
+                      : livePhase === 'thinking'
+                        ? 'THINKING'
+                        : livePhase === 'speaking'
+                          ? 'SPEAKING'
+                          : liveMuted
+                            ? 'MUTED'
+                            : 'READY'}
+                  </Text>
+                </View>
+
+                <Pressable
+                  nativeID="live-call-voice-btn"
+                  accessibilityRole="button"
+                  accessibilityLabel="Switch British assistant voice"
+                  onPress={handleCycleBritishVoice}
+                  style={({ pressed }) => [
+                    styles.liveVoiceChip,
+                    {
+                      backgroundColor: theme.surface,
+                      borderColor: theme.border,
+                      opacity: pressed ? 0.78 : 1,
+                    },
+                  ]}
+                >
+                  <Volume2 size={11} color={theme.accentText} strokeWidth={2.1} />
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.liveVoiceChipText, { color: theme.inkSecondary }]}
+                  >
+                    {getActiveVoiceSummary(preferredVoiceName)}
+                  </Text>
+                </Pressable>
               </View>
             </View>
 
-            {/* Acoustic Center Ring (Tap to Interrupt / Send / Resume) */}
+            {/* Acoustic Center Ring + 5-Bar Live Waveform */}
             <Pressable
               nativeID="live-call-ring-btn"
               accessibilityRole="button"
@@ -1522,29 +1876,63 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
                 ]}
               >
                 {livePhase === 'listening' ? (
-                  <Mic size={30} color="#FFFFFF" strokeWidth={2} />
+                  <Mic size={28} color="#FFFFFF" strokeWidth={2} />
                 ) : livePhase === 'speaking' ? (
-                  <Volume2 size={30} color={theme.accentInk} strokeWidth={2} />
+                  <Volume2 size={28} color={theme.accentInk} strokeWidth={2} />
                 ) : livePhase === 'thinking' ? (
-                  <Cpu size={28} color={theme.inkSecondary} strokeWidth={2} />
+                  <Cpu size={26} color={theme.inkSecondary} strokeWidth={2} />
                 ) : (
-                  <MicOff size={28} color={theme.inkMuted} strokeWidth={2} />
+                  <MicOff size={26} color={theme.inkMuted} strokeWidth={2} />
                 )}
               </View>
             </Pressable>
+
+            {/* Animated 5-bar waveform */}
+            <View style={styles.liveWaveRow}>
+              {[0, 1, 2, 3, 4].map((barIdx) => {
+                const isAnimated =
+                  livePhase === 'listening' || livePhase === 'speaking';
+                const phaseAngle = waveTick * 0.85 + barIdx * 1.15;
+                const barHeight = isAnimated
+                  ? Math.round(7 + Math.abs(Math.sin(phaseAngle)) * 15)
+                  : livePhase === 'thinking'
+                    ? barIdx === 2
+                      ? 12
+                      : 7
+                    : 5;
+                const barColor =
+                  livePhase === 'listening'
+                    ? theme.amber
+                    : livePhase === 'speaking'
+                      ? theme.accent
+                      : theme.borderStrong;
+                return (
+                  <View
+                    key={`wave_${barIdx}`}
+                    style={[
+                      styles.liveWaveBar,
+                      { height: barHeight, backgroundColor: barColor },
+                    ]}
+                  />
+                );
+              })}
+            </View>
 
             <Text style={[styles.liveHintText, { color: theme.inkMuted }]}>
               {livePhase === 'listening'
                 ? 'Speak naturally — pauses send automatically, or tap ring to send now'
                 : livePhase === 'thinking'
-                  ? 'Streaming response...'
+                  ? `${activeModelSpec.label} is replying...`
                   : livePhase === 'speaking'
-                    ? 'Tap ring anytime to interrupt and talk'
-                    : 'Tap the ring to speak'}
+                    ? 'Tap ring anytime to interrupt and jump in'
+                    : liveNeedsTapPrompt
+                      ? 'Tap the ring to reply'
+                      : 'Tap the ring to speak'}
             </Text>
 
-            {/* Live Transcript Cards */}
+            {/* Rolling Multi-Turn Conversation Transcript */}
             <ScrollView
+              ref={liveCaptionsScrollRef as never}
               style={styles.liveCaptionsScroll}
               contentContainerStyle={styles.liveCaptionsContent}
             >
@@ -1569,20 +1957,55 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
                 </View>
               )}
 
+              {liveCallLog.map((entry) => {
+                const isUser = entry.role === 'user';
+                return (
+                  <View
+                    key={entry.id}
+                    style={[
+                      styles.liveCaptionCard,
+                      {
+                        backgroundColor: isUser
+                          ? theme.surfaceSubtle
+                          : theme.surface,
+                        borderColor: theme.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.liveCaptionRole,
+                        { color: isUser ? theme.amberText : theme.accentText },
+                      ]}
+                    >
+                      {isUser
+                        ? 'YOU'
+                        : (entry.agentName ?? 'ASSISTANT').toUpperCase()}
+                    </Text>
+                    <Text
+                      dir="auto"
+                      style={[styles.liveCaptionBody, { color: theme.ink }]}
+                    >
+                      {entry.text}
+                    </Text>
+                  </View>
+                );
+              })}
+
               {!!liveUserCaption && (
                 <View
                   style={[
                     styles.liveCaptionCard,
                     {
-                      backgroundColor: theme.surface,
-                      borderColor: theme.border,
+                      backgroundColor: theme.amberSoft,
+                      borderColor: theme.amber,
                     },
                   ]}
                 >
                   <Text
                     style={[styles.liveCaptionRole, { color: theme.amberText }]}
                   >
-                    YOU
+                    YOU (LISTENING...)
                   </Text>
                   <Text
                     dir="auto"
@@ -1599,7 +2022,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
                     styles.liveCaptionCard,
                     {
                       backgroundColor: theme.surface,
-                      borderColor: theme.border,
+                      borderColor: theme.accent,
                     },
                   ]}
                 >
@@ -1609,7 +2032,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
                       { color: theme.accentText },
                     ]}
                   >
-                    {activeChatAgent ? activeChatAgent.name.toUpperCase() : 'AI'}
+                    {(activeChatAgent ? activeChatAgent.name : 'ASSISTANT').toUpperCase()} · LIVE
                   </Text>
                   <Text
                     dir="auto"
@@ -1617,32 +2040,33 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
                   >
                     {liveAiCaption}
                   </Text>
-                  {liveLinks.length > 0 && (
-                    <View style={[styles.linksRow, { marginTop: 6 }]}>
-                      {liveLinks.map((link) => (
-                        <Pressable
-                          key={`live_${link.label}`}
-                          onPress={() => {
-                            handleEndLiveCall();
-                            void handleActionLink(link);
-                          }}
-                          style={[
-                            styles.linkChip,
-                            { backgroundColor: theme.accentSoft },
-                          ]}
-                        >
-                          <Text
-                            style={[
-                              styles.linkChipText,
-                              { color: theme.accentText },
-                            ]}
-                          >
-                            {link.label}
-                          </Text>
-                        </Pressable>
-                      ))}
-                    </View>
-                  )}
+                </View>
+              )}
+
+              {liveLinks.length > 0 && (
+                <View style={[styles.linksRow, { marginTop: 2 }]}>
+                  {liveLinks.map((link) => (
+                    <Pressable
+                      key={`live_${link.label}`}
+                      onPress={() => {
+                        handleEndLiveCall();
+                        void handleActionLink(link);
+                      }}
+                      style={[
+                        styles.linkChip,
+                        { backgroundColor: theme.accentSoft },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.linkChipText,
+                          { color: theme.accentText },
+                        ]}
+                      >
+                        {link.label}
+                      </Text>
+                    </Pressable>
+                  ))}
                 </View>
               )}
             </ScrollView>
@@ -1744,7 +2168,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
           </View>
         ) : (
           <>
-        {/* 3-Tab Switcher: Chat | Crew | Dispatch */}
+        {/* 4-Tab Switcher: Chat | Crew | Dispatch | Usage */}
         <View
           style={[
             styles.modeTabBar,
@@ -1754,8 +2178,9 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
           {(
             [
               { id: 'chat', label: 'Chat', icon: MessageSquare },
-              { id: 'crew', label: `Crew (${store.agents.length})`, icon: Bot },
+              { id: 'crew', label: 'Crew', icon: Bot },
               { id: 'dispatch', label: 'Dispatch', icon: Cpu },
+              { id: 'usage', label: 'Usage', icon: Gauge },
             ] as const
           ).map((item) => {
             const active = tab === item.id;
@@ -1779,6 +2204,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
                   strokeWidth={2}
                 />
                 <Text
+                  numberOfLines={1}
                   style={[
                     styles.modeTabText,
                     {
@@ -1860,6 +2286,49 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
                 );
               })}
             </ScrollView>
+
+            {/* Live Model Context Window Bar */}
+            <Pressable
+              nativeID="chat-context-window-bar"
+              accessibilityRole="button"
+              accessibilityLabel="Open model usage windows"
+              onPress={() => setTab('usage')}
+              style={({ pressed }) => [
+                styles.contextBar,
+                {
+                  backgroundColor: theme.surfaceSubtle,
+                  borderTopColor: theme.border,
+                  borderBottomColor: theme.border,
+                  opacity: pressed ? 0.78 : 1,
+                },
+              ]}
+            >
+              <View style={styles.contextBarLeft}>
+                <Gauge size={12} color={theme.accentText} strokeWidth={2} />
+                <Text
+                  numberOfLines={1}
+                  style={[styles.contextBarModel, { color: theme.ink }]}
+                >
+                  {activeModelSpec.label}
+                </Text>
+              </View>
+              <View style={styles.contextBarRight}>
+                <Text
+                  style={[styles.contextBarMono, { color: theme.inkSecondary }]}
+                >
+                  {formatCompactTokens(activeThreadTokens)} /{' '}
+                  {formatCompactTokens(activeModelSpec.contextWindow)} ctx ·{' '}
+                  {activeModelSpec.dailyRequestLimit !== null
+                    ? `${activeRequestsToday}/${activeModelSpec.dailyRequestLimit}d`
+                    : `${activeRequestsToday} today`}
+                </Text>
+                <ChevronRight
+                  size={12}
+                  color={theme.inkMuted}
+                  strokeWidth={2}
+                />
+              </View>
+            </Pressable>
 
             {/* Quick prompts */}
             <ScrollView
@@ -2827,6 +3296,471 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
             )}
           </ScrollView>
         )}
+
+        {/* ================= TAB 4: MODEL USAGE WINDOWS ================= */}
+        {tab === 'usage' && (
+          <ScrollView
+            nativeID="assistant-usage-tab"
+            style={[styles.tabBodyScroll, { backgroundColor: theme.bg }]}
+            contentContainerStyle={styles.crewScrollContent}
+          >
+            <View style={styles.crewTopRow}>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={[styles.crewTitle, { color: theme.ink }]}>
+                  Model Usage Windows
+                </Text>
+                <Text style={[styles.crewSub, { color: theme.inkSecondary }]}>
+                  Context size, free-tier daily quota, and what each model does best
+                </Text>
+              </View>
+              {Object.keys(store.modelUsage).length > 0 && (
+                <Pressable
+                  nativeID="usage-reset-btn"
+                  accessibilityRole="button"
+                  onPress={store.resetModelUsage}
+                  style={({ pressed }) => [
+                    styles.usageResetBtn,
+                    {
+                      backgroundColor: theme.surfaceSubtle,
+                      borderColor: theme.border,
+                      opacity: pressed ? 0.75 : 1,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.usageResetText,
+                      { color: theme.inkSecondary },
+                    ]}
+                  >
+                    Reset
+                  </Text>
+                </Pressable>
+              )}
+            </View>
+
+            {/* Top 3 Live Summary Cards */}
+            <View style={styles.usageStatsRow}>
+              <View
+                style={[
+                  styles.usageStatCard,
+                  { backgroundColor: theme.surface, borderColor: theme.border },
+                ]}
+              >
+                <Text style={[styles.usageStatLabel, { color: theme.inkMuted }]}>
+                  CALLS TODAY
+                </Text>
+                <Text style={[styles.usageStatVal, { color: theme.ink }]}>
+                  {usageSummary.callsToday}
+                </Text>
+              </View>
+              <View
+                style={[
+                  styles.usageStatCard,
+                  { backgroundColor: theme.surface, borderColor: theme.border },
+                ]}
+              >
+                <Text style={[styles.usageStatLabel, { color: theme.inkMuted }]}>
+                  TOKENS TODAY
+                </Text>
+                <Text style={[styles.usageStatVal, { color: theme.ink }]}>
+                  {formatCompactTokens(usageSummary.tokensToday)}
+                </Text>
+              </View>
+              <View
+                style={[
+                  styles.usageStatCard,
+                  { backgroundColor: theme.surface, borderColor: theme.border },
+                ]}
+              >
+                <Text style={[styles.usageStatLabel, { color: theme.inkMuted }]}>
+                  ACTIVE CTX
+                </Text>
+                <Text style={[styles.usageStatVal, { color: theme.accentText }]}>
+                  {activeContextPct < 1 && activeThreadTokens > 0
+                    ? '<1%'
+                    : `${Math.round(activeContextPct)}%`}
+                </Text>
+              </View>
+            </View>
+
+            {/* Filter Toggle: Active & Used vs Full Catalog */}
+            <View style={styles.usageFilterRow}>
+              {(
+                [
+                  { id: 'active', label: 'Active & Used' },
+                  { id: 'all', label: `All Models (${MODEL_PRESETS.length})` },
+                ] as const
+              ).map((f) => {
+                const active = usageFilter === f.id;
+                return (
+                  <Pressable
+                    key={f.id}
+                    nativeID={`usage-filter-${f.id}`}
+                    onPress={() => setUsageFilter(f.id)}
+                    style={[
+                      styles.selectPill,
+                      {
+                        flex: 1,
+                        alignItems: 'center',
+                        backgroundColor: active
+                          ? theme.accentSoft
+                          : theme.surface,
+                        borderColor: active ? theme.accent : theme.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.selectPillText,
+                        { color: active ? theme.accentText : theme.inkSecondary },
+                      ]}
+                    >
+                      {f.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            {/* Per-Model Usage Window Cards */}
+            <View style={styles.crewList}>
+              {usageCatalog.map(({ key, spec, assignedAgentName, isActiveChat }) => {
+                const stat = store.modelUsage[key];
+                const reqToday =
+                  stat?.dayKey === todayKey ? stat.requestsToday : 0;
+                const tokToday =
+                  stat?.dayKey === todayKey
+                    ? stat.inputTokensToday + stat.outputTokensToday
+                    : 0;
+
+                const ctxUsed = isActiveChat
+                  ? activeThreadTokens
+                  : (stat?.lastPromptTokens ?? 0);
+                const ctxRatio = Math.min(
+                  1,
+                  ctxUsed / Math.max(1, spec.contextWindow),
+                );
+                const ctxBarColor =
+                  ctxRatio > 0.85
+                    ? theme.danger
+                    : ctxRatio > 0.65
+                      ? theme.amber
+                      : theme.accent;
+
+                // Determine quota window display (live header > daily cap > RPM cap)
+                const hasLiveHeader =
+                  typeof stat?.rateLimitRequests === 'number' &&
+                  stat.rateLimitRequests > 0 &&
+                  typeof stat?.rateLimitRemainingRequests === 'number';
+
+                const quotaUsed = hasLiveHeader
+                  ? Math.max(
+                      0,
+                      stat!.rateLimitRequests! -
+                        stat!.rateLimitRemainingRequests!,
+                    )
+                  : reqToday;
+                const quotaLimit = hasLiveHeader
+                  ? stat!.rateLimitRequests!
+                  : spec.dailyRequestLimit;
+                const quotaRatio =
+                  quotaLimit && quotaLimit > 0
+                    ? Math.min(1, quotaUsed / quotaLimit)
+                    : reqToday > 0
+                      ? Math.min(1, reqToday / 50)
+                      : 0;
+                const quotaBarColor =
+                  quotaLimit && quotaRatio > 0.85
+                    ? theme.danger
+                    : quotaLimit && quotaRatio > 0.65
+                      ? theme.amber
+                      : theme.accent;
+
+                return (
+                  <View
+                    key={key}
+                    style={[
+                      styles.usageCard,
+                      {
+                        backgroundColor: theme.surface,
+                        borderColor: isActiveChat ? theme.accent : theme.border,
+                      },
+                    ]}
+                  >
+                    {/* Header Row */}
+                    <View style={styles.agentCardTop}>
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <View style={styles.agentCardTitleRow}>
+                          <Text
+                            numberOfLines={1}
+                            style={[styles.agentCardName, { color: theme.ink }]}
+                          >
+                            {spec.label}
+                          </Text>
+                          {isActiveChat && (
+                            <View
+                              style={[
+                                styles.freeBadge,
+                                { backgroundColor: theme.accent },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.freeBadgeText,
+                                  { color: theme.accentInk },
+                                ]}
+                              >
+                                ACTIVE
+                              </Text>
+                            </View>
+                          )}
+                        </View>
+                        <View style={styles.usageBadgesRow}>
+                          <Text
+                            style={[
+                              styles.usageProviderTag,
+                              {
+                                color: theme.inkSecondary,
+                                backgroundColor: theme.surfaceSubtle,
+                              },
+                            ]}
+                          >
+                            {PROVIDER_LABELS[spec.provider]}
+                          </Text>
+                          {spec.freeTier && (
+                            <View
+                              style={[
+                                styles.freeBadge,
+                                { backgroundColor: theme.accentSoft },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.freeBadgeText,
+                                  { color: theme.accentText },
+                                ]}
+                              >
+                                FREE
+                              </Text>
+                            </View>
+                          )}
+                          {spec.supportsVision && (
+                            <View
+                              style={[
+                                styles.freeBadge,
+                                { backgroundColor: theme.amberSoft },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.freeBadgeText,
+                                  { color: theme.amberText },
+                                ]}
+                              >
+                                VISION
+                              </Text>
+                            </View>
+                          )}
+                          {spec.supportsThinking && (
+                            <View
+                              style={[
+                                styles.freeBadge,
+                                { backgroundColor: theme.surfaceSubtle },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.freeBadgeText,
+                                  { color: theme.inkSecondary },
+                                ]}
+                              >
+                                THINK
+                              </Text>
+                            </View>
+                          )}
+                          {!!assignedAgentName && (
+                            <Text
+                              numberOfLines={1}
+                              style={[
+                                styles.usageAssignedText,
+                                { color: theme.inkMuted },
+                              ]}
+                            >
+                              · {assignedAgentName}
+                            </Text>
+                          )}
+                        </View>
+                      </View>
+
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => handleUseModelFromUsage(spec)}
+                        style={({ pressed }) => [
+                          styles.agentMiniBtn,
+                          {
+                            backgroundColor: theme.accentSoft,
+                            opacity: pressed ? 0.78 : 1,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.agentMiniBtnText,
+                            { color: theme.accentText },
+                          ]}
+                        >
+                          {assignedAgentName ? 'Chat' : 'Use'}
+                        </Text>
+                      </Pressable>
+                    </View>
+
+                    {/* Meter 1: Context Window */}
+                    <View style={styles.meterBlock}>
+                      <View style={styles.meterHeaderRow}>
+                        <Text
+                          style={[
+                            styles.meterLabel,
+                            { color: theme.inkSecondary },
+                          ]}
+                        >
+                          Context Window
+                        </Text>
+                        <Text
+                          style={[styles.meterValue, { color: theme.ink }]}
+                        >
+                          {formatCompactTokens(ctxUsed)} /{' '}
+                          {formatCompactTokens(spec.contextWindow)} tokens
+                        </Text>
+                      </View>
+                      <View
+                        style={[
+                          styles.meterTrack,
+                          { backgroundColor: theme.surfaceSubtle },
+                        ]}
+                      >
+                        <View
+                          style={[
+                            styles.meterFill,
+                            {
+                              width: `${Math.max(ctxUsed > 0 ? 3 : 0, Math.round(ctxRatio * 100))}%`,
+                              backgroundColor: ctxBarColor,
+                            },
+                          ]}
+                        />
+                      </View>
+                    </View>
+
+                    {/* Meter 2: Daily / Rate Quota Window */}
+                    <View style={styles.meterBlock}>
+                      <View style={styles.meterHeaderRow}>
+                        <Text
+                          style={[
+                            styles.meterLabel,
+                            { color: theme.inkSecondary },
+                          ]}
+                        >
+                          {hasLiveHeader
+                            ? 'Live Quota Window'
+                            : quotaLimit
+                              ? 'Daily Free Window'
+                              : 'Rate Limit Window'}
+                        </Text>
+                        <Text
+                          style={[styles.meterValue, { color: theme.ink }]}
+                        >
+                          {hasLiveHeader
+                            ? `${stat!.rateLimitRemainingRequests} / ${stat!.rateLimitRequests} left`
+                            : quotaLimit
+                              ? `${reqToday} / ${quotaLimit} today`
+                              : `${reqToday} today · ${spec.rpmLimit ? `${spec.rpmLimit} RPM` : 'Auto'}`}
+                        </Text>
+                      </View>
+                      <View
+                        style={[
+                          styles.meterTrack,
+                          { backgroundColor: theme.surfaceSubtle },
+                        ]}
+                      >
+                        <View
+                          style={[
+                            styles.meterFill,
+                            {
+                              width: `${Math.max(quotaUsed > 0 ? 3 : 0, Math.round(quotaRatio * 100))}%`,
+                              backgroundColor: quotaBarColor,
+                            },
+                          ]}
+                        />
+                      </View>
+                    </View>
+
+                    {/* Compact Spec Strip */}
+                    <View style={styles.usageSpecsStrip}>
+                      <Text
+                        style={[styles.usageSpecMono, { color: theme.inkMuted }]}
+                      >
+                        Max out {formatCompactTokens(spec.maxOutputTokens)}
+                      </Text>
+                      {spec.rpmLimit !== null && (
+                        <Text
+                          style={[
+                            styles.usageSpecMono,
+                            { color: theme.inkMuted },
+                          ]}
+                        >
+                          · {spec.rpmLimit} RPM
+                        </Text>
+                      )}
+                      {stat && stat.lastLatencyMs > 0 && (
+                        <Text
+                          style={[
+                            styles.usageSpecMono,
+                            { color: theme.inkMuted },
+                          ]}
+                        >
+                          · {(stat.lastLatencyMs / 1000).toFixed(1)}s last
+                        </Text>
+                      )}
+                      {tokToday > 0 && (
+                        <Text
+                          style={[
+                            styles.usageSpecMono,
+                            { color: theme.accentText },
+                          ]}
+                        >
+                          · {formatCompactTokens(tokToday)} tok today
+                        </Text>
+                      )}
+                    </View>
+
+                    {/* Coaching Tip: Best Used For */}
+                    <View
+                      style={[
+                        styles.usageTipBox,
+                        {
+                          backgroundColor: theme.surfaceSubtle,
+                          borderColor: theme.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.usageTipText,
+                          { color: theme.inkSecondary },
+                        ]}
+                      >
+                        <Text style={{ fontWeight: '700', color: theme.ink }}>
+                          Best for:{' '}
+                        </Text>
+                        {spec.bestFor}
+                      </Text>
+                    </View>
+                  </View>
+                );
+              })}
+            </View>
+          </ScrollView>
+        )}
           </>
         )}
       </View>
@@ -3669,5 +4603,212 @@ const styles = StyleSheet.create({
     fontFamily: FONT_SANS,
     fontSize: 14,
     fontWeight: '700',
+  },
+  liveCallTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  liveAgentPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+    borderRadius: RADII.pill,
+    borderWidth: 1,
+    cursor: 'pointer',
+  },
+  liveTimerMono: {
+    fontFamily: FONT_MONO,
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  liveMetaBadgesRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  liveVoiceChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    maxWidth: 190,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: RADII.pill,
+    borderWidth: 1,
+    cursor: 'pointer',
+  },
+  liveVoiceChipText: {
+    fontFamily: FONT_SANS,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  liveWaveRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    height: 24,
+    marginBottom: 4,
+  },
+  liveWaveBar: {
+    width: 4,
+    borderRadius: 2,
+  },
+  contextBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderTopWidth: 1,
+    borderBottomWidth: 1,
+    flexShrink: 0,
+    cursor: 'pointer',
+  },
+  contextBarLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flex: 1,
+    minWidth: 0,
+  },
+  contextBarModel: {
+    fontFamily: FONT_SANS,
+    fontSize: 11.5,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
+  contextBarRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    flexShrink: 0,
+  },
+  contextBarMono: {
+    fontFamily: FONT_MONO,
+    fontSize: 10.5,
+  },
+  usageResetBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: RADII.xs,
+    borderWidth: 1,
+    cursor: 'pointer',
+  },
+  usageResetText: {
+    fontFamily: FONT_SANS,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  usageStatsRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  usageStatCard: {
+    flex: 1,
+    borderWidth: 1,
+    borderRadius: RADII.sm,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    gap: 2,
+  },
+  usageStatLabel: {
+    fontFamily: FONT_MONO,
+    fontSize: 9.5,
+    fontWeight: '700',
+    letterSpacing: 0.4,
+  },
+  usageStatVal: {
+    fontFamily: FONT_MONO,
+    fontSize: 16,
+    fontWeight: '700',
+  },
+  usageFilterRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  usageCard: {
+    borderWidth: 1,
+    borderRadius: RADII.md,
+    padding: 12,
+    gap: 10,
+  },
+  usageBadgesRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 5,
+    marginTop: 4,
+  },
+  usageProviderTag: {
+    fontFamily: FONT_MONO,
+    fontSize: 9.5,
+    fontWeight: '600',
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: 4,
+    overflow: 'hidden',
+  },
+  usageAssignedText: {
+    fontFamily: FONT_SANS,
+    fontSize: 11,
+    flexShrink: 1,
+  },
+  meterBlock: {
+    gap: 4,
+  },
+  meterHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  meterLabel: {
+    fontFamily: FONT_SANS,
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
+  meterValue: {
+    fontFamily: FONT_MONO,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  meterTrack: {
+    height: 6,
+    borderRadius: 3,
+    overflow: 'hidden',
+    width: '100%',
+  },
+  meterFill: {
+    height: '100%',
+    borderRadius: 3,
+  },
+  usageSpecsStrip: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 6,
+  },
+  usageSpecMono: {
+    fontFamily: FONT_MONO,
+    fontSize: 10.5,
+  },
+  usageTipBox: {
+    borderWidth: 1,
+    borderRadius: RADII.xs,
+    paddingHorizontal: 9,
+    paddingVertical: 7,
+  },
+  usageTipText: {
+    fontFamily: FONT_SANS,
+    fontSize: 12,
+    lineHeight: 17,
   },
 });

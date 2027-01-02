@@ -159,6 +159,11 @@ interface GeminiResponse {
       parts?: GeminiPart[];
     };
   }>;
+  usageMetadata?: {
+    promptTokenCount?: number;
+    candidatesTokenCount?: number;
+    totalTokenCount?: number;
+  };
   error?: {
     code?: number;
     message?: string;
@@ -179,6 +184,11 @@ interface OpenAIChatResponse {
       reasoning?: string | null;
     };
   }>;
+  usage?: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    total_tokens?: number;
+  };
   error?: {
     message?: string;
   };
@@ -636,11 +646,11 @@ function buildSystemInstruction(
 
   if (voiceMode) {
     contextLines.push(
-      'LIVE VOICE CONVERSATION RULES (CRITICAL): You are talking out loud in a real-time phone-call style conversation with the user. Respond like a real, friendly, grounded human — use natural phrasing, contractions, and conversational rhythm. Keep replies concise (1 to 3 short spoken sentences unless they explicitly ask for a longer breakdown). NEVER use markdown, asterisks, bullet lists, emojis, or formatting symbols. Reply in the same language the user spoke (English or Hebrew). Ask a brief natural follow-up only when it genuinely helps keep the conversation flowing.',
+      'LIVE VOICE CONVERSATION RULES (CRITICAL): You are speaking aloud in a real-time phone call as a calm, sharp, refined British AI assistant (Jarvis-like poise — warm, witty, composed, never stiff or robotic). Write in smooth, flowing spoken prose using natural contractions and effortless transitions so speech synthesis flows cleanly without choppy pauses. Keep replies concise (1 to 3 flowing sentences unless asked for a deep breakdown). NEVER use markdown, asterisks, bullet points, numbered lists, emojis, or slash symbols. Match the user’s language (British English when spoken to in English, natural Hebrew when spoken to in Hebrew).',
     );
   } else {
     contextLines.push(
-      'Respond naturally like a sharp, helpful real person (match the user’s language — English or Hebrew — and keep replies clear and conversational).',
+      'Respond naturally with calm, sharp clarity — like a trusted British AI co-pilot who talks like a real person (match English or Hebrew).',
     );
   }
 
@@ -731,11 +741,73 @@ function buildSystemInstruction(
   return contextLines.join('\n');
 }
 
-interface ProviderCallResult {
+interface RateLimitSnapshot {
+  rateLimitRequests?: number;
+  rateLimitRemainingRequests?: number;
+  rateLimitResetRequests?: string;
+  rateLimitTokens?: number;
+  rateLimitRemainingTokens?: number;
+}
+
+interface ProviderCallResult extends RateLimitSnapshot {
   ok: boolean;
   rawText: string;
   reasoning?: string;
   usedModel: string;
+  promptTokens?: number;
+  completionTokens?: number;
+}
+
+export function estimateTokens(text: string): number {
+  const clean = text.trim();
+  if (!clean) return 0;
+  // Hebrew/non-ASCII averages ~2.5 chars/token, English ~4 chars/token
+  const nonAscii = (clean.match(/[^\x00-\x7F]/g) ?? []).length;
+  const ascii = clean.length - nonAscii;
+  return Math.max(1, Math.ceil(ascii / 4 + nonAscii / 2.4));
+}
+
+export function estimateThreadContextTokens(
+  store: AppStore,
+  agent: AgentProfile | null,
+  history: AssistantMessage[],
+  draftInput = '',
+): number {
+  const sys = buildSystemInstruction(store, agent, false);
+  const recent = history
+    .filter((m) => m.id !== 'welcome')
+    .slice(-16)
+    .map((m) => m.text)
+    .join('\n');
+  return (
+    estimateTokens(sys) +
+    estimateTokens(recent) +
+    estimateTokens(draftInput)
+  );
+}
+
+function parseNumHeader(headers: Headers, name: string): number | undefined {
+  const val = headers.get(name);
+  if (!val) return undefined;
+  const parsed = Number(val);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function parseRateLimitHeaders(headers: Headers): RateLimitSnapshot {
+  return {
+    rateLimitRequests: parseNumHeader(headers, 'x-ratelimit-limit-requests'),
+    rateLimitRemainingRequests: parseNumHeader(
+      headers,
+      'x-ratelimit-remaining-requests',
+    ),
+    rateLimitResetRequests:
+      headers.get('x-ratelimit-reset-requests') ?? undefined,
+    rateLimitTokens: parseNumHeader(headers, 'x-ratelimit-limit-tokens'),
+    rateLimitRemainingTokens: parseNumHeader(
+      headers,
+      'x-ratelimit-remaining-tokens',
+    ),
+  };
 }
 
 function parseDataUrl(
@@ -767,6 +839,12 @@ async function callGeminiModel(
       role: m.role === 'user' ? 'user' : 'model',
       parts: [{ text: m.text }],
     }));
+
+  const estPromptTokens =
+    estimateTokens(systemInstruction) +
+    estimateTokens(recentTurns.map((t) => t.parts[0].text).join('\n')) +
+    estimateTokens(userPrompt) +
+    (imageUrl ? 258 : 0);
 
   const userParts: Array<
     { text: string } | { inline_data: { mime_type: string; data: string } }
@@ -821,6 +899,7 @@ async function callGeminiModel(
         continue;
       }
 
+      const rl = parseRateLimitHeaders(res.headers);
       const contentType = res.headers.get('content-type') ?? '';
       if (useStream && res.body && contentType.includes('text/event-stream')) {
         const reader = res.body.getReader();
@@ -828,6 +907,8 @@ async function callGeminiModel(
         let buffer = '';
         let fullText = '';
         let fullThought = '';
+        let promptTokens: number | undefined;
+        let completionTokens: number | undefined;
 
         while (true) {
           const { done, value } = await reader.read();
@@ -843,6 +924,12 @@ async function callGeminiModel(
             if (!payload || payload === '[DONE]') continue;
             try {
               const parsed = JSON.parse(payload) as GeminiResponse;
+              if (parsed.usageMetadata?.promptTokenCount) {
+                promptTokens = parsed.usageMetadata.promptTokenCount;
+              }
+              if (parsed.usageMetadata?.candidatesTokenCount) {
+                completionTokens = parsed.usageMetadata.candidatesTokenCount;
+              }
               const parts = parsed.candidates?.[0]?.content?.parts ?? [];
               for (const part of parts) {
                 if (typeof part.text !== 'string' || !part.text) continue;
@@ -871,13 +958,25 @@ async function callGeminiModel(
             rawText: finalText,
             reasoning: fullThought.trim() || undefined,
             usedModel: model,
+            promptTokens: promptTokens ?? estPromptTokens,
+            completionTokens:
+              completionTokens ?? estimateTokens(finalText + fullThought),
+            ...rl,
           };
         }
       } else {
         const data = (await res.json().catch(() => ({}))) as GeminiResponse;
         const rawText = extractGeminiText(data);
         if (rawText) {
-          return { ok: true, rawText, usedModel: model };
+          return {
+            ok: true,
+            rawText,
+            usedModel: model,
+            promptTokens: data.usageMetadata?.promptTokenCount ?? estPromptTokens,
+            completionTokens:
+              data.usageMetadata?.candidatesTokenCount ?? estimateTokens(rawText),
+            ...rl,
+          };
         }
       }
     } catch (err) {
@@ -914,6 +1013,12 @@ async function callOpenAICompatible(
       role: m.role === 'user' ? 'user' : 'assistant',
       content: m.text,
     }));
+
+  const estPromptTokens =
+    estimateTokens(systemInstruction) +
+    estimateTokens(recentTurns.map((t) => t.content).join('\n')) +
+    estimateTokens(userPrompt) +
+    (imageUrl ? 512 : 0);
 
   const userContent = imageUrl
     ? [
@@ -954,6 +1059,7 @@ async function callOpenAICompatible(
       };
     }
 
+    const rl = parseRateLimitHeaders(res.headers);
     const contentType = res.headers.get('content-type') ?? '';
     if (stream && res.body && contentType.includes('text/event-stream')) {
       const reader = res.body.getReader();
@@ -961,6 +1067,8 @@ async function callOpenAICompatible(
       let buffer = '';
       let fullContent = '';
       let fullReasoning = '';
+      let promptTokens: number | undefined;
+      let completionTokens: number | undefined;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -976,6 +1084,12 @@ async function callOpenAICompatible(
           if (!payload || payload === '[DONE]') continue;
           try {
             const parsed = JSON.parse(payload) as OpenAIChatResponse;
+            if (parsed.usage?.prompt_tokens) {
+              promptTokens = parsed.usage.prompt_tokens;
+            }
+            if (parsed.usage?.completion_tokens) {
+              completionTokens = parsed.usage.completion_tokens;
+            }
             const delta = parsed.choices?.[0]?.delta;
             if (!delta) continue;
             const r = delta.reasoning_content ?? delta.reasoning;
@@ -1003,6 +1117,10 @@ async function callOpenAICompatible(
           rawText: trimmedContent || trimmedReasoning,
           reasoning: trimmedReasoning || undefined,
           usedModel: modelId,
+          promptTokens: promptTokens ?? estPromptTokens,
+          completionTokens:
+            completionTokens ?? estimateTokens(trimmedContent + trimmedReasoning),
+          ...rl,
         };
       }
       return {
@@ -1022,6 +1140,10 @@ async function callOpenAICompatible(
         rawText: rawText || reasoning,
         reasoning: reasoning || undefined,
         usedModel: modelId,
+        promptTokens: data.usage?.prompt_tokens ?? estPromptTokens,
+        completionTokens:
+          data.usage?.completion_tokens ?? estimateTokens(rawText + reasoning),
+        ...rl,
       };
     }
     return {
@@ -1200,6 +1322,7 @@ export async function runAgentMission(
   };
 
   // 1. Try the agent's primary provider first
+  let usedProvider: AgentProfile['provider'] = agent.provider;
   let result = await runProvider(agent.provider, agent.modelId);
   let fallbackNotice = '';
   const primaryMissing = result === null;
@@ -1230,6 +1353,7 @@ export async function runAgentMission(
       const attempt = await runProvider(candidate.provider, candidate.modelId);
       if (attempt && attempt.ok) {
         result = attempt;
+        usedProvider = candidate.provider;
         if (!voiceMode) {
           fallbackNotice = primaryMissing
             ? `\n\n(Auto-routed via ${attempt.usedModel} — configure ${agent.provider} in Settings to run ${agent.modelId})`
@@ -1266,6 +1390,19 @@ export async function runAgentMission(
     };
   }
 
+  store.recordModelUsage({
+    provider: usedProvider,
+    modelId: result.usedModel,
+    promptTokens: result.promptTokens ?? 0,
+    completionTokens: result.completionTokens ?? 0,
+    latencyMs: elapsedMs,
+    rateLimitRequests: result.rateLimitRequests,
+    rateLimitRemainingRequests: result.rateLimitRemainingRequests,
+    rateLimitResetRequests: result.rateLimitResetRequests,
+    rateLimitTokens: result.rateLimitTokens,
+    rateLimitRemainingTokens: result.rateLimitRemainingTokens,
+  });
+
   const { cleanText, links, actionsApplied } = applyStructuredActions(
     result.rawText,
     store,
@@ -1281,6 +1418,34 @@ export async function runAgentMission(
     links: links.length > 0 ? links : undefined,
     actionsApplied,
   };
+}
+
+export function resolveAutoTarget(store: AppStore): {
+  provider: AgentProfile['provider'];
+  modelId: string;
+} {
+  const defaultProvider: AgentProfile['provider'] = store.settings.omniRouteBaseUrl?.trim()
+    ? 'omniroute'
+    : store.settings.geminiApiKey?.trim()
+      ? 'gemini'
+      : store.settings.groqApiKey?.trim()
+        ? 'groq'
+        : store.settings.openRouterApiKey?.trim()
+          ? 'openrouter'
+          : store.settings.nvidiaApiKey?.trim()
+            ? 'nvidia'
+            : 'custom';
+  const defaultModel =
+    defaultProvider === 'omniroute'
+      ? 'auto/cheap'
+      : defaultProvider === 'gemini'
+        ? 'gemini-3.8-flash'
+        : defaultProvider === 'groq'
+          ? 'openai/gpt-oss-120b'
+          : defaultProvider === 'nvidia'
+            ? 'nvidia/nemotron-3.5-bolt-e4b'
+            : 'openrouter/free';
+  return { provider: defaultProvider, modelId: defaultModel };
 }
 
 export async function runAssistantCommand(
@@ -1316,27 +1481,8 @@ export async function runAssistantCommand(
   );
 
   const buildDefaultAgent = (): AgentProfile => {
-    const defaultProvider: AgentProfile['provider'] = store.settings.omniRouteBaseUrl?.trim()
-      ? 'omniroute'
-      : store.settings.geminiApiKey?.trim()
-        ? 'gemini'
-        : store.settings.groqApiKey?.trim()
-          ? 'groq'
-          : store.settings.openRouterApiKey?.trim()
-            ? 'openrouter'
-            : store.settings.nvidiaApiKey?.trim()
-              ? 'nvidia'
-              : 'custom';
-    const defaultModel =
-      defaultProvider === 'omniroute'
-        ? 'auto/cheap'
-        : defaultProvider === 'gemini'
-          ? 'gemini-3.8-flash'
-          : defaultProvider === 'groq'
-            ? 'openai/gpt-oss-120b'
-            : defaultProvider === 'nvidia'
-              ? 'nvidia/nemotron-3.5-bolt-e4b'
-              : 'openrouter/free';
+    const { provider: defaultProvider, modelId: defaultModel } =
+      resolveAutoTarget(store);
 
     return {
       id: 'default_assistant',

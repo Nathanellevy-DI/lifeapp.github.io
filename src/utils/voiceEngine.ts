@@ -29,6 +29,8 @@ interface SpeechRecognitionInstance {
 type SpeechRecognitionCtor = new () => SpeechRecognitionInstance;
 
 let cachedVoices: SpeechSynthesisVoice[] = [];
+// Keep strong references to active utterances so iOS Safari GC never kills speech mid-sentence!
+const activeUtterances = new Set<SpeechSynthesisUtterance>();
 
 function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
   if (typeof window === 'undefined') return null;
@@ -71,36 +73,122 @@ export function warmVoices(): void {
 const NOVELTY_VOICE_RE =
   /(albert|bad news|bahh|bells|boing|bubbles|cellos|good news|jester|organ|superstar|trinoids|whisper|wobble|zarvox|eddy|flo|grandma|grandpa|reed|rocko|sandy|shelley)/i;
 
-const PREFERRED_VOICE_RE =
-  /(siri|enhanced|premium|natural|ava|zoe|samantha|karen|daniel|moira|tessa|nicky|carmit|google)/i;
+// Ranked specifically for a refined, calm, Jarvis-like British male AI assistant voice
+const BRITISH_MALE_TOP_RE = /(arthur|jamie|oliver|daniel|malcolm|uk english male|george|ryan)/i;
+const PREMIUM_QUALITY_RE = /(premium|enhanced|siri|neural|natural)/i;
+const HEBREW_GOOD_RE = /(carmit|enhanced|premium|siri|natural)/i;
 
-function pickBestVoice(targetLang: string): SpeechSynthesisVoice | null {
-  if (!isVoiceOutputSupported()) return null;
+function getAllVoices(): SpeechSynthesisVoice[] {
+  if (!isVoiceOutputSupported()) return [];
   const live = window.speechSynthesis.getVoices();
-  const voices = live.length > 0 ? live : cachedVoices;
+  if (live.length > 0) {
+    cachedVoices = live;
+    return live;
+  }
+  return cachedVoices;
+}
+
+export interface VoiceOption {
+  name: string;
+  lang: string;
+  label: string;
+  isBritish: boolean;
+}
+
+export function listAvailableVoices(): VoiceOption[] {
+  const voices = getAllVoices().filter((v) => !NOVELTY_VOICE_RE.test(v.name));
+  const englishOrHebrew = voices.filter((v) => {
+    const l = v.lang.toLowerCase();
+    return l.startsWith('en') || l.startsWith('he') || l.startsWith('iw');
+  });
+
+  const score = (v: SpeechSynthesisVoice): number => {
+    let s = 0;
+    const l = v.lang.toLowerCase();
+    if (l.startsWith('en-gb') || l.startsWith('en_gb')) s += 80;
+    if (BRITISH_MALE_TOP_RE.test(v.name)) s += 65;
+    if (PREMIUM_QUALITY_RE.test(v.name)) s += 35;
+    if (l.startsWith('he') || l.startsWith('iw')) s += 15;
+    return s;
+  };
+
+  return [...englishOrHebrew]
+    .sort((a, b) => score(b) - score(a))
+    .slice(0, 18)
+    .map((v) => ({
+      name: v.name,
+      lang: v.lang,
+      label: `${v.name} (${v.lang})`,
+      isBritish:
+        v.lang.toLowerCase().startsWith('en-gb') ||
+        v.lang.toLowerCase().startsWith('en_gb'),
+    }));
+}
+
+export function getActiveVoiceSummary(preferredVoiceName?: string): string {
+  const voice = pickBestVoice('en-GB', preferredVoiceName);
+  if (!voice) return 'British AI (System)';
+  return `${voice.name} · ${voice.lang}`;
+}
+
+function pickBestVoice(
+  targetLang: string,
+  preferredVoiceName?: string,
+): SpeechSynthesisVoice | null {
+  const voices = getAllVoices();
   if (voices.length === 0) return null;
 
-  const exact = targetLang.toLowerCase();
-  const prefix = exact.slice(0, 2);
+  const isHebrew =
+    targetLang.toLowerCase().startsWith('he') ||
+    targetLang.toLowerCase().startsWith('iw');
 
-  const candidates = voices.filter((v) =>
-    v.lang.toLowerCase().startsWith(prefix),
+  // Respect explicit user voice choice for English
+  if (!isHebrew && preferredVoiceName) {
+    const chosen = voices.find((v) => v.name === preferredVoiceName);
+    if (chosen) return chosen;
+  }
+
+  if (isHebrew) {
+    const hebrewVoices = voices.filter((v) => {
+      const l = v.lang.toLowerCase();
+      return (l.startsWith('he') || l.startsWith('iw')) && !NOVELTY_VOICE_RE.test(v.name);
+    });
+    if (hebrewVoices.length === 0) return null;
+    hebrewVoices.sort((a, b) => {
+      const sa = (HEBREW_GOOD_RE.test(a.name) ? 40 : 0) + (PREMIUM_QUALITY_RE.test(a.name) ? 30 : 0);
+      const sb = (HEBREW_GOOD_RE.test(b.name) ? 40 : 0) + (PREMIUM_QUALITY_RE.test(b.name) ? 30 : 0);
+      return sb - sa;
+    });
+    return hebrewVoices[0] ?? null;
+  }
+
+  // For English: strongly prefer refined British male voices (Daniel / Arthur / Jamie / Oliver en-GB)
+  const enVoices = voices.filter(
+    (v) => v.lang.toLowerCase().startsWith('en') && !NOVELTY_VOICE_RE.test(v.name),
   );
-  if (candidates.length === 0) return null;
+  if (enVoices.length === 0) return null;
 
-  const scoreVoice = (v: SpeechSynthesisVoice): number => {
+  const scoreBritishJarvis = (v: SpeechSynthesisVoice): number => {
     let score = 0;
-    const name = v.name ?? '';
-    if (v.lang.toLowerCase() === exact) score += 20;
-    if (PREFERRED_VOICE_RE.test(name)) score += 35;
-    if (/enhanced|premium|siri|natural/i.test(name)) score += 25;
+    const l = v.lang.toLowerCase();
+    const n = v.name ?? '';
+    const isUK = l.startsWith('en-gb') || l.startsWith('en_gb');
+    const isMaleUk = BRITISH_MALE_TOP_RE.test(n);
+
+    if (isUK) score += 90;
+    if (isMaleUk) score += 75;
+    if (isUK && isMaleUk) score += 50; // Daniel / Arthur / Jamie / Oliver (en-GB)
+    if (PREMIUM_QUALITY_RE.test(n)) score += 45; // Enhanced / Premium / Siri / Neural
+    if (/(siri|enhanced|premium)/i.test(n) && isUK) score += 35;
+    if (/(female|martha|serena|kate|stephanie|samantha|victoria|karen)/i.test(n)) {
+      score -= 18;
+    }
     if (v.localService) score += 5;
-    if (NOVELTY_VOICE_RE.test(name)) score -= 100;
     return score;
   };
 
-  candidates.sort((a, b) => scoreVoice(b) - scoreVoice(a));
-  return candidates[0] ?? null;
+  enVoices.sort((a, b) => scoreBritishJarvis(b) - scoreBritishJarvis(a));
+  return enVoices[0] ?? null;
 }
 
 export interface VoiceSession {
@@ -113,25 +201,28 @@ export function startVoiceRecognition(options: {
   silenceMs?: number;
   onInterim: (transcript: string) => void;
   onFinal: (transcript: string) => void;
-  onNoSpeech?: () => void;
-  onError: (message: string) => void;
+  onNoSpeech?: (instantStop: boolean) => void;
+  onError: (message: string, isAutoBlocked: boolean) => void;
   onEnd: () => void;
 }): VoiceSession | null {
   const Ctor = getSpeechRecognitionCtor();
   if (!Ctor) {
     options.onError(
       'Voice recognition is not supported in this browser. Open LifeApp in iPhone Safari to talk live.',
+      false,
     );
     return null;
   }
 
   const recognition = new Ctor();
-  recognition.lang = options.lang;
+  // Use en-GB for British recognition when English is selected (understands US & UK accents cleanly)
+  recognition.lang = options.lang === 'he-IL' ? 'he-IL' : 'en-GB';
   recognition.continuous = false;
   recognition.interimResults = true;
   recognition.maxAlternatives = 1;
 
-  const silenceMs = options.silenceMs ?? 1450;
+  const silenceMs = options.silenceMs ?? 1950;
+  const startedAt = Date.now();
   let finalText = '';
   let latestInterim = '';
   let delivered = false;
@@ -153,7 +244,8 @@ export function startVoiceRecognition(options: {
     if (text) {
       options.onFinal(text);
     } else if (!hadError) {
-      options.onNoSpeech?.();
+      const instantStop = Date.now() - startedAt < 650;
+      options.onNoSpeech?.(instantStop);
     }
   };
 
@@ -192,13 +284,18 @@ export function startVoiceRecognition(options: {
       return;
     }
     hadError = true;
+    const isAutoBlocked =
+      event.error === 'not-allowed' ||
+      event.error === 'service-not-allowed' ||
+      event.error === 'audio-capture';
     if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
       options.onError(
-        'Microphone access was blocked. Allow Microphone for Safari in iPhone Settings, then tap the mic again.',
+        'Microphone access needed — tap the ring to speak, or allow Microphone for Safari in iPhone Settings.',
+        true,
       );
       return;
     }
-    options.onError(`Voice input error: ${event.error}`);
+    options.onError(`Voice input paused (${event.error}). Tap the ring to continue.`, isAutoBlocked);
   };
 
   recognition.onend = () => {
@@ -210,7 +307,8 @@ export function startVoiceRecognition(options: {
     recognition.start();
   } catch (err) {
     options.onError(
-      err instanceof Error ? err.message : 'Could not start microphone.',
+      err instanceof Error ? err.message : 'Tap the ring to start speaking.',
+      true,
     );
     return null;
   }
@@ -236,48 +334,70 @@ export function startVoiceRecognition(options: {
   };
 }
 
+/**
+ * Turns LLM text into smooth, natural spoken prose (no robot symbols, no chopped markdown).
+ */
 export function cleanTextForSpeech(raw: string): string {
   return raw
     .replace(/<<<ACTION[\s\S]*?>>>/g, '')
     .replace(/<<<ACTION[\s\S]*$/g, '')
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/https?:\/\/\S+/g, '')
-    .replace(/[*_`#>~•·]/g, ' ')
+    .replace(/₪\s*(\d[\d.,]*)/g, '$1 shekels')
+    .replace(/\$\s*(\d[\d.,]*)/g, '$1 dollars')
+    .replace(/€\s*(\d[\d.,]*)/g, '$1 euros')
+    .replace(/(\d[\d.,]*)\s*%/g, '$1 percent')
+    .replace(/\s*[·•—–]\s*/g, ', ')
+    .replace(/[*_`#>~|]/g, '')
     .replace(/\n{2,}/g, '. ')
-    .replace(/\n/g, ', ')
+    .replace(/\n+/g, ', ')
+    .replace(/,\s*,+/g, ', ')
+    .replace(/\.\s*,/g, '.')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
-function splitForSpeech(text: string): string[] {
+/**
+ * Groups speech into smooth full thoughts (~220 chars max) to avoid choppy robotic pauses
+ * while staying safely under iOS Safari's long-utterance stall threshold.
+ */
+function groupForNaturalFlow(text: string): string[] {
   const cleaned = cleanTextForSpeech(text);
   if (!cleaned) return [];
-  // Keep chunks under ~180 chars so iOS Safari speechSynthesis never stalls on long replies
-  const rawSentences = cleaned.split(/(?<=[.!?])\s+/);
-  const chunks: string[] = [];
-  for (const s of rawSentences) {
-    const trimmed = s.trim();
-    if (!trimmed) continue;
-    if (trimmed.length <= 185) {
-      chunks.push(trimmed);
+
+  const sentences = cleaned.split(/(?<=[.!?])\s+/).filter(Boolean);
+  const smoothChunks: string[] = [];
+  let buffer = '';
+
+  for (const s of sentences) {
+    if (buffer && (buffer.length + 1 + s.length) <= 220) {
+      buffer = `${buffer} ${s}`;
     } else {
-      const subParts = trimmed.split(/(?<=[,;:])\s+/);
-      let cur = '';
-      for (const part of subParts) {
-        if ((cur + ' ' + part).trim().length > 180 && cur) {
-          chunks.push(cur.trim());
-          cur = part;
-        } else {
-          cur = `${cur} ${part}`.trim();
+      if (buffer) smoothChunks.push(buffer);
+      if (s.length <= 240) {
+        buffer = s;
+      } else {
+        // Split only ultra-long run-on sentences at natural clause breaks
+        const parts = s.split(/(?<=[,;:])\s+/);
+        let cur = '';
+        for (const p of parts) {
+          if (cur && (cur.length + 1 + p.length) > 220) {
+            smoothChunks.push(cur);
+            cur = p;
+          } else {
+            cur = cur ? `${cur} ${p}` : p;
+          }
         }
+        buffer = cur;
       }
-      if (cur) chunks.push(cur.trim());
     }
   }
-  return chunks;
+  if (buffer) smoothChunks.push(buffer);
+  return smoothChunks;
 }
 
 export function stopSpeaking(): void {
+  activeUtterances.clear();
   if (!isVoiceOutputSupported()) return;
   try {
     window.speechSynthesis.cancel();
@@ -302,35 +422,64 @@ export function unlockSpeech(): void {
   }
 }
 
+function buildUtterance(
+  text: string,
+  preferredLang: VoiceLang,
+  preferredVoiceName?: string,
+  rate = 0.96,
+): SpeechSynthesisUtterance {
+  const hasHebrew = /[\u0590-\u05FF]/.test(text);
+  const targetLang = hasHebrew ? 'he-IL' : 'en-GB';
+  const voice = pickBestVoice(
+    hasHebrew ? 'he-IL' : preferredLang === 'he-IL' ? 'en-GB' : targetLang,
+    preferredVoiceName,
+  );
+
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = voice?.lang || targetLang;
+  // Slightly measured British Jarvis cadence (smooth, composed, warm)
+  u.rate = rate;
+  u.pitch = hasHebrew ? 1.0 : 0.93;
+  if (voice) u.voice = voice;
+  return u;
+}
+
 export function speakText(
   rawText: string,
   preferredLang: VoiceLang = 'en-US',
   onEnd?: () => void,
+  preferredVoiceName?: string,
+  rate = 0.96,
 ): boolean {
   if (!isVoiceOutputSupported()) return false;
-  const chunks = splitForSpeech(rawText);
+  const chunks = groupForNaturalFlow(rawText);
   if (chunks.length === 0) {
     onEnd?.();
     return false;
   }
 
   try {
-    window.speechSynthesis.cancel();
-    const hasHebrew = /[\u0590-\u05FF]/.test(rawText);
-    const targetLang = hasHebrew ? 'he-IL' : preferredLang;
-    const voice = pickBestVoice(targetLang);
+    stopSpeaking();
+    let remaining = chunks.length;
+    let doneCalled = false;
+    const complete = () => {
+      if (doneCalled) return;
+      doneCalled = true;
+      onEnd?.();
+    };
 
-    chunks.forEach((chunk, index) => {
-      const utterance = new SpeechSynthesisUtterance(chunk);
-      utterance.lang = targetLang;
-      utterance.rate = 1.02;
-      if (voice) utterance.voice = voice;
-      if (index === chunks.length - 1) {
-        utterance.onend = () => onEnd?.();
-        utterance.onerror = () => onEnd?.();
-      }
-      window.speechSynthesis.speak(utterance);
-    });
+    for (const chunk of chunks) {
+      const u = buildUtterance(chunk, preferredLang, preferredVoiceName, rate);
+      activeUtterances.add(u);
+      const onFinishOne = () => {
+        activeUtterances.delete(u);
+        remaining -= 1;
+        if (remaining <= 0) complete();
+      };
+      u.onend = onFinishOne;
+      u.onerror = onFinishOne;
+      window.speechSynthesis.speak(u);
+    }
     return true;
   } catch {
     onEnd?.();
@@ -345,50 +494,75 @@ export interface StreamingSpeaker {
 }
 
 /**
- * Real-time sentence-by-sentence streaming TTS queue.
- * Speaks the very first sentence as soon as it streams from the LLM for low-latency live conversation.
+ * Real-time smooth streaming TTS queue with iOS Safari GC protection & watchdog.
+ * Speaks complete flowing sentences as they stream in without robotic chopping.
  */
 export function createStreamingSpeaker(
   preferredLang: VoiceLang,
-  callbacks: { onFirstSpeak?: () => void; onDone?: () => void } = {},
+  callbacks: {
+    onFirstSpeak?: () => void;
+    onDone?: () => void;
+    preferredVoiceName?: string;
+    rate?: number;
+  } = {},
 ): StreamingSpeaker {
   warmVoices();
+  const rate = callbacks.rate ?? 0.96;
   let spokenOffset = 0;
   let stopped = false;
   let finished = false;
   let pendingCount = 0;
   let startedSpeaking = false;
   let doneFired = false;
+  let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearWatchdog = () => {
+    if (watchdogTimer) {
+      clearTimeout(watchdogTimer);
+      watchdogTimer = null;
+    }
+  };
 
   const fireDone = () => {
+    clearWatchdog();
     if (doneFired || stopped) return;
     doneFired = true;
     callbacks.onDone?.();
   };
 
-  const enqueueChunk = (rawChunk: string) => {
+  const resetWatchdog = (expectedMs: number) => {
+    clearWatchdog();
+    watchdogTimer = setTimeout(() => {
+      if (!stopped && finished && !doneFired) {
+        activeUtterances.clear();
+        pendingCount = 0;
+        fireDone();
+      }
+    }, Math.max(4500, expectedMs));
+  };
+
+  const enqueuePiece = (rawPiece: string) => {
     if (stopped || !isVoiceOutputSupported()) return;
-    const cleaned = cleanTextForSpeech(rawChunk);
-    if (!cleaned) return;
-
-    const hasHebrew = /[\u0590-\u05FF]/.test(cleaned);
-    const targetLang = hasHebrew ? 'he-IL' : preferredLang;
-    const voice = pickBestVoice(targetLang);
-
-    const subChunks = splitForSpeech(cleaned);
-    for (const part of subChunks) {
+    const chunks = groupForNaturalFlow(rawPiece);
+    for (const part of chunks) {
       pendingCount += 1;
-      const u = new SpeechSynthesisUtterance(part);
-      u.lang = targetLang;
-      u.rate = 1.02;
-      if (voice) u.voice = voice;
+      const u = buildUtterance(
+        part,
+        preferredLang,
+        callbacks.preferredVoiceName,
+        rate,
+      );
+      activeUtterances.add(u);
       u.onstart = () => {
         if (!startedSpeaking && !stopped) {
           startedSpeaking = true;
           callbacks.onFirstSpeak?.();
         }
+        // ~75ms per char + 2.5s grace so Safari can never hang in SPEAKING
+        resetWatchdog(part.length * 80 + 3000);
       };
       const onFinishOne = () => {
+        activeUtterances.delete(u);
         pendingCount = Math.max(0, pendingCount - 1);
         if (finished && pendingCount === 0) {
           fireDone();
@@ -397,6 +571,7 @@ export function createStreamingSpeaker(
       u.onend = onFinishOne;
       u.onerror = onFinishOne;
       try {
+        window.speechSynthesis.resume?.();
         window.speechSynthesis.speak(u);
       } catch {
         onFinishOne();
@@ -404,7 +579,7 @@ export function createStreamingSpeaker(
     }
   };
 
-  const drainReadySentences = (fullText: string, flushAll: boolean) => {
+  const drainReady = (fullText: string, flushAll: boolean) => {
     if (stopped) return;
     const safeFull = fullText
       .replace(/<<<ACTION[\s\S]*?>>>/g, '')
@@ -413,22 +588,21 @@ export function createStreamingSpeaker(
 
     let remaining = safeFull.slice(spokenOffset);
     while (remaining.length > 0) {
-      const sentenceBoundary = remaining.match(/^([\s\S]*?[.!?](?:\s+|$)|[\s\S]*?\n+)/);
-      if (sentenceBoundary && sentenceBoundary[1].trim().length >= 8) {
-        const piece = sentenceBoundary[1];
+      // Wait for a full natural sentence (>= 28 chars) so words flow smoothly instead of chopping short phrases
+      const boundary = remaining.match(/^([\s\S]*?[.!?](?:\s+|$)|[\s\S]*?\n+)/);
+      if (boundary && boundary[1].trim().length >= 28) {
+        const piece = boundary[1];
         spokenOffset += piece.length;
         remaining = safeFull.slice(spokenOffset);
-        enqueueChunk(piece);
+        enqueuePiece(piece);
         continue;
       }
-      if (!flushAll && remaining.length > 150) {
-        const commaIdx = remaining.lastIndexOf(',', 150);
-        const spaceIdx = remaining.lastIndexOf(' ', 150);
-        const cut = commaIdx > 40 ? commaIdx + 1 : spaceIdx > 40 ? spaceIdx + 1 : 140;
-        const piece = remaining.slice(0, cut);
+      if (!flushAll && remaining.length > 210) {
+        const cut = remaining.lastIndexOf(' ', 210);
+        const piece = remaining.slice(0, cut > 60 ? cut + 1 : 200);
         spokenOffset += piece.length;
         remaining = safeFull.slice(spokenOffset);
-        enqueueChunk(piece);
+        enqueuePiece(piece);
         continue;
       }
       break;
@@ -436,27 +610,30 @@ export function createStreamingSpeaker(
 
     if (flushAll && remaining.trim()) {
       spokenOffset = safeFull.length;
-      enqueueChunk(remaining);
+      enqueuePiece(remaining);
     }
   };
 
   return {
     pushText: (fullTextSoFar: string) => {
       if (stopped || finished) return;
-      drainReadySentences(fullTextSoFar, false);
+      drainReady(fullTextSoFar, false);
     },
     finish: (finalFullText: string) => {
       if (stopped || finished) return;
       finished = true;
-      drainReadySentences(finalFullText, true);
+      drainReady(finalFullText, true);
       if (pendingCount === 0) {
         fireDone();
+      } else {
+        resetWatchdog(14000);
       }
     },
     stop: () => {
       stopped = true;
       finished = true;
       pendingCount = 0;
+      clearWatchdog();
       stopSpeaking();
     },
   };

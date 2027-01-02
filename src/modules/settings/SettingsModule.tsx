@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Pressable,
   ScrollView,
@@ -16,6 +16,7 @@ import {
   Sun,
   Trash2,
   Upload,
+  Volume2,
 } from 'lucide-react';
 import { useTheme } from '../../context/ThemeContext';
 import type { DuoLayoutState } from '../../hooks/useDuoLayout';
@@ -33,6 +34,14 @@ import {
   testOmniRouteConnection,
   testOpenRouterConnection,
 } from '../../utils/assistantEngine';
+import {
+  getActiveVoiceSummary,
+  listAvailableVoices,
+  speakText,
+  unlockSpeech,
+  warmVoices,
+  type VoiceOption,
+} from '../../utils/voiceEngine';
 
 interface SettingsModuleProps {
   store: AppStore;
@@ -71,7 +80,16 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
     ok: boolean;
     message: string;
   } | null>(null);
+  const [voiceOptions, setVoiceOptions] = useState<VoiceOption[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    warmVoices();
+    const refresh = () => setVoiceOptions(listAvailableVoices());
+    refresh();
+    const timer = setTimeout(refresh, 450);
+    return () => clearTimeout(timer);
+  }, []);
 
   const flashStatus = (msg: string) => {
     setStatusMessage(msg);
@@ -490,6 +508,142 @@ export const SettingsModule: React.FC<SettingsModuleProps> = ({
                   );
                 })}
               </View>
+            </View>
+
+            <View style={[styles.divider, { backgroundColor: theme.border }]} />
+
+            <View style={styles.cardRowVertical}>
+              <View style={styles.voicePickerHead}>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text style={[styles.rowTitle, { color: theme.ink }]}>
+                    Assistant Voice (British Jarvis)
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.rowDesc, { color: theme.inkSecondary }]}
+                  >
+                    Active: {getActiveVoiceSummary(store.settings.preferredVoiceName)}
+                  </Text>
+                </View>
+                <Pressable
+                  nativeID="settings-test-voice-btn"
+                  accessibilityRole="button"
+                  onPress={() => {
+                    unlockSpeech();
+                    speakText(
+                      'Good evening. All systems are online and ready whenever you need me.',
+                      'en-US',
+                      undefined,
+                      store.settings.preferredVoiceName,
+                    );
+                  }}
+                  style={({ pressed }) => [
+                    styles.miniBtn,
+                    {
+                      backgroundColor: theme.accentSoft,
+                      opacity: pressed ? 0.78 : 1,
+                    },
+                  ]}
+                >
+                  <Volume2 size={13} color={theme.accentText} strokeWidth={2} />
+                  <Text style={[styles.miniBtnText, { color: theme.accentText }]}>
+                    Test Voice
+                  </Text>
+                </Pressable>
+              </View>
+
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                style={styles.voiceChipsScroll}
+                contentContainerStyle={styles.voiceChipsRow}
+              >
+                <Pressable
+                  onPress={() => {
+                    store.updateSettings({ preferredVoiceName: '' });
+                    unlockSpeech();
+                    speakText(
+                      'Right away. British assistant voice selected.',
+                      'en-US',
+                      undefined,
+                      '',
+                    );
+                  }}
+                  style={[
+                    styles.voiceChip,
+                    {
+                      backgroundColor: !store.settings.preferredVoiceName
+                        ? theme.accent
+                        : theme.surfaceSubtle,
+                      borderColor: !store.settings.preferredVoiceName
+                        ? theme.accent
+                        : theme.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.voiceChipText,
+                      {
+                        color: !store.settings.preferredVoiceName
+                          ? theme.accentInk
+                          : theme.inkSecondary,
+                      },
+                    ]}
+                  >
+                    Auto · British Jarvis
+                  </Text>
+                </Pressable>
+
+                {voiceOptions
+                  .filter((v) => v.lang.toLowerCase().startsWith('en'))
+                  .map((v) => {
+                    const active = store.settings.preferredVoiceName === v.name;
+                    return (
+                      <Pressable
+                        key={`${v.name}_${v.lang}`}
+                        onPress={() => {
+                          store.updateSettings({ preferredVoiceName: v.name });
+                          unlockSpeech();
+                          speakText(
+                            'Right away. Ready whenever you are.',
+                            'en-US',
+                            undefined,
+                            v.name,
+                          );
+                        }}
+                        style={[
+                          styles.voiceChip,
+                          {
+                            backgroundColor: active
+                              ? theme.accent
+                              : theme.surfaceSubtle,
+                            borderColor: active ? theme.accent : theme.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.voiceChipText,
+                            {
+                              color: active
+                                ? theme.accentInk
+                                : theme.inkSecondary,
+                            },
+                          ]}
+                        >
+                          {v.name} ({v.lang})
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+              </ScrollView>
+
+              <Text style={[styles.rowDesc, { color: theme.inkMuted }]}>
+                For the smoothest natural Jarvis voice on iPhone, download Daniel
+                (Enhanced) or Jamie (Premium) in iPhone Settings → Accessibility →
+                Spoken Content → Voices → English (UK).
+              </Text>
             </View>
           </View>
         </View>
@@ -1634,5 +1788,32 @@ const styles = StyleSheet.create({
     fontFamily: FONT_MONO,
     fontSize: 11.5,
     lineHeight: 17,
+  },
+  voicePickerHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  voiceChipsScroll: {
+    flexGrow: 0,
+    flexShrink: 0,
+  },
+  voiceChipsRow: {
+    flexDirection: 'row',
+    gap: 6,
+    paddingVertical: 2,
+  },
+  voiceChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: RADII.xs,
+    borderWidth: 1,
+    cursor: 'pointer',
+  },
+  voiceChipText: {
+    fontFamily: FONT_SANS,
+    fontSize: 12,
+    fontWeight: '600',
   },
 });
