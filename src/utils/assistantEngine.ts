@@ -603,7 +603,19 @@ function applyStructuredActions(
   return { cleanText, links, actionsApplied };
 }
 
-function buildSystemInstruction(store: AppStore, agent?: AgentProfile | null): string {
+function stripActionTagsForPreview(raw: string): string {
+  const withoutComplete = raw.replace(/<<<ACTION\s*\{[\s\S]*?\}\s*>>>/g, '');
+  const partialIdx = withoutComplete.indexOf('<<<ACTION');
+  const trimmed =
+    partialIdx >= 0 ? withoutComplete.slice(0, partialIdx) : withoutComplete;
+  return trimmed.trimEnd();
+}
+
+function buildSystemInstruction(
+  store: AppStore,
+  agent?: AgentProfile | null,
+  voiceMode = false,
+): string {
   const currency = store.settings.currency ?? 'ILS';
   const monthKey = getMonthKey(todayIso());
   const report = computeMonthlyReport(
@@ -619,8 +631,18 @@ function buildSystemInstruction(store: AppStore, agent?: AgentProfile | null): s
       ? `You are "${agent.name}" (${agent.role}) inside LifeApp on iPhone Duo.`
       : `You are LifeApp Assistant inside a personal iPhone Duo app.`,
     agent?.systemPrompt ||
-      'Be concise, practical, and direct (2–6 crisp lines unless asked for detail).',
+      'Be warm, sharp, natural, and direct — talk like a real person who knows the user well.',
   ];
+
+  if (voiceMode) {
+    contextLines.push(
+      'LIVE VOICE CONVERSATION RULES (CRITICAL): You are talking out loud in a real-time phone-call style conversation with the user. Respond like a real, friendly, grounded human — use natural phrasing, contractions, and conversational rhythm. Keep replies concise (1 to 3 short spoken sentences unless they explicitly ask for a longer breakdown). NEVER use markdown, asterisks, bullet lists, emojis, or formatting symbols. Reply in the same language the user spoke (English or Hebrew). Ask a brief natural follow-up only when it genuinely helps keep the conversation flowing.',
+    );
+  } else {
+    contextLines.push(
+      'Respond naturally like a sharp, helpful real person (match the user’s language — English or Hebrew — and keep replies clear and conversational).',
+    );
+  }
 
   if (agent && agent.trainingRules.length > 0) {
     contextLines.push(
@@ -700,7 +722,7 @@ function buildSystemInstruction(store: AppStore, agent?: AgentProfile | null): s
   }
   if (toolHints.length > 0) {
     contextLines.push(
-      `When the user asks to add/log items into the app, append one or more exact action tags at the end of your reply:\n${toolHints.join(
+      `When the user asks to add/log items into the app, confirm naturally and append the exact action tag(s) at the very end (hidden from speech):\n${toolHints.join(
         '\n',
       )}`,
     );
@@ -731,6 +753,7 @@ async function callGeminiModel(
   userPrompt: string,
   history: AssistantMessage[],
   imageUrl?: string,
+  onStream?: StreamDeltaCallback,
 ): Promise<ProviderCallResult> {
   const candidates = [
     preferredModel,
@@ -739,7 +762,7 @@ async function callGeminiModel(
 
   const recentTurns = history
     .filter((m) => m.id !== 'welcome')
-    .slice(-8)
+    .slice(-16)
     .map((m) => ({
       role: m.role === 'user' ? 'user' : 'model',
       parts: [{ text: m.text }],
@@ -766,34 +789,96 @@ async function callGeminiModel(
 
   for (const model of candidates) {
     try {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
-          apiKey,
-        )}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            system_instruction: { parts: [{ text: systemInstruction }] },
-            contents: [...recentTurns, { role: 'user', parts: userParts }],
-          }),
-        },
-      );
-      const data = (await res.json().catch(() => ({}))) as GeminiResponse;
-      if (res.ok) {
+      const useStream = Boolean(onStream);
+      const url = useStream
+        ? `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${encodeURIComponent(
+            apiKey,
+          )}`
+        : `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
+            apiKey,
+          )}`;
+
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: systemInstruction }] },
+          contents: [...recentTurns, { role: 'user', parts: userParts }],
+        }),
+      });
+
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as GeminiResponse;
+        lastError = errData.error?.message
+          ? `Gemini (${model}) HTTP ${res.status}: ${errData.error.message}`
+          : `Gemini (${model}) HTTP ${res.status}`;
+        if (
+          res.status === 400 &&
+          /api key|invalid/i.test(errData.error?.message ?? '')
+        ) {
+          break;
+        }
+        continue;
+      }
+
+      const contentType = res.headers.get('content-type') ?? '';
+      if (useStream && res.body && contentType.includes('text/event-stream')) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let fullText = '';
+        let fullThought = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() ?? '';
+
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line.startsWith('data:')) continue;
+            const payload = line.slice(5).trim();
+            if (!payload || payload === '[DONE]') continue;
+            try {
+              const parsed = JSON.parse(payload) as GeminiResponse;
+              const parts = parsed.candidates?.[0]?.content?.parts ?? [];
+              for (const part of parts) {
+                if (typeof part.text !== 'string' || !part.text) continue;
+                if (part.thought) {
+                  fullThought += part.text;
+                } else {
+                  fullText += part.text;
+                }
+              }
+              if (fullText || fullThought) {
+                onStream?.({
+                  content: stripActionTagsForPreview(fullText),
+                  reasoning: fullThought,
+                });
+              }
+            } catch {
+              // Skip incomplete SSE chunk
+            }
+          }
+        }
+
+        const finalText = fullText.trim();
+        if (finalText) {
+          return {
+            ok: true,
+            rawText: finalText,
+            reasoning: fullThought.trim() || undefined,
+            usedModel: model,
+          };
+        }
+      } else {
+        const data = (await res.json().catch(() => ({}))) as GeminiResponse;
         const rawText = extractGeminiText(data);
         if (rawText) {
           return { ok: true, rawText, usedModel: model };
         }
-      }
-      lastError = data.error?.message
-        ? `Gemini (${model}) HTTP ${res.status}: ${data.error.message}`
-        : `Gemini (${model}) HTTP ${res.status}`;
-      if (
-        res.status === 400 &&
-        /api key|invalid/i.test(data.error?.message ?? '')
-      ) {
-        break;
       }
     } catch (err) {
       lastError = err instanceof Error ? err.message : 'Network error';
@@ -824,7 +909,7 @@ async function callOpenAICompatible(
 
   const recentTurns = history
     .filter((m) => m.id !== 'welcome')
-    .slice(-8)
+    .slice(-16)
     .map((m) => ({
       role: m.role === 'user' ? 'user' : 'assistant',
       content: m.text,
@@ -900,7 +985,10 @@ async function callOpenAICompatible(
             if (typeof delta.content === 'string' && delta.content.length > 0) {
               fullContent += delta.content;
             }
-            onStream?.({ content: fullContent, reasoning: fullReasoning });
+            onStream?.({
+              content: stripActionTagsForPreview(fullContent),
+              reasoning: fullReasoning,
+            });
           } catch {
             // Skip malformed SSE keepalive chunk
           }
@@ -971,18 +1059,24 @@ export async function runAgentMission(
   prompt: string,
   store: AppStore,
   history: AssistantMessage[] = [],
-  options: { imageUrl?: string; onStream?: StreamDeltaCallback } = {},
+  options: {
+    imageUrl?: string;
+    onStream?: StreamDeltaCallback;
+    voiceMode?: boolean;
+  } = {},
 ): Promise<AgentRunResult> {
   const started = Date.now();
-  const systemInstruction = buildSystemInstruction(store, agent);
-  const { imageUrl, onStream } = options;
+  const { imageUrl, onStream, voiceMode = false } = options;
+  const systemInstruction = buildSystemInstruction(store, agent, voiceMode);
 
   const nvidiaKey = store.settings.nvidiaApiKey?.trim() || '';
   const nvidiaBase = normalizeOmniRouteBase(
     store.settings.nvidiaBaseUrl?.trim() ||
       'https://integrate.api.nvidia.com/v1',
   );
-  const nvidiaEnableThinking = store.settings.nvidiaEnableThinking ?? true;
+  const nvidiaEnableThinking = voiceMode
+    ? false
+    : (store.settings.nvidiaEnableThinking ?? true);
 
   const omniRouteBase = normalizeOmniRouteBase(
     store.settings.omniRouteBaseUrl ?? '',
@@ -1051,6 +1145,7 @@ export async function runAgentMission(
         prompt,
         history,
         imageUrl,
+        onStream,
       );
     }
     if (provider === 'groq') {
@@ -1135,9 +1230,11 @@ export async function runAgentMission(
       const attempt = await runProvider(candidate.provider, candidate.modelId);
       if (attempt && attempt.ok) {
         result = attempt;
-        fallbackNotice = primaryMissing
-          ? `\n\n(Auto-routed via ${attempt.usedModel} — configure ${agent.provider} in Settings to run ${agent.modelId})`
-          : `\n\n(Fallback via ${attempt.usedModel} after ${agent.provider} error)`;
+        if (!voiceMode) {
+          fallbackNotice = primaryMissing
+            ? `\n\n(Auto-routed via ${attempt.usedModel} — configure ${agent.provider} in Settings to run ${agent.modelId})`
+            : `\n\n(Fallback via ${attempt.usedModel} after ${agent.provider} error)`;
+        }
         break;
       }
     }
@@ -1191,7 +1288,11 @@ export async function runAssistantCommand(
   store: AppStore,
   history: AssistantMessage[] = [],
   activeAgent?: AgentProfile | null,
-  options: { imageUrl?: string; onStream?: StreamDeltaCallback } = {},
+  options: {
+    imageUrl?: string;
+    onStream?: StreamDeltaCallback;
+    voiceMode?: boolean;
+  } = {},
 ): Promise<{
   text: string;
   reasoning?: string;
@@ -1202,7 +1303,7 @@ export async function runAssistantCommand(
 }> {
   const input = rawInput.trim();
   const lower = input.toLowerCase();
-  const { imageUrl, onStream } = options;
+  const { imageUrl, onStream, voiceMode = false } = options;
   const currency = store.settings.currency ?? 'ILS';
   const monthKey = getMonthKey(todayIso());
   const hasAnyKey = Boolean(
@@ -1213,6 +1314,44 @@ export async function runAssistantCommand(
       store.settings.openRouterApiKey?.trim() ||
       store.settings.customApiBaseUrl?.trim(),
   );
+
+  const buildDefaultAgent = (): AgentProfile => {
+    const defaultProvider: AgentProfile['provider'] = store.settings.omniRouteBaseUrl?.trim()
+      ? 'omniroute'
+      : store.settings.geminiApiKey?.trim()
+        ? 'gemini'
+        : store.settings.groqApiKey?.trim()
+          ? 'groq'
+          : store.settings.openRouterApiKey?.trim()
+            ? 'openrouter'
+            : store.settings.nvidiaApiKey?.trim()
+              ? 'nvidia'
+              : 'custom';
+    const defaultModel =
+      defaultProvider === 'omniroute'
+        ? 'auto/cheap'
+        : defaultProvider === 'gemini'
+          ? 'gemini-3.8-flash'
+          : defaultProvider === 'groq'
+            ? 'openai/gpt-oss-120b'
+            : defaultProvider === 'nvidia'
+              ? 'nvidia/nemotron-3.5-bolt-e4b'
+              : 'openrouter/free';
+
+    return {
+      id: 'default_assistant',
+      name: 'LifeApp Assistant',
+      role: 'Personal AI Companion',
+      provider: defaultProvider,
+      modelId: defaultModel,
+      systemPrompt:
+        'You are a warm, sharp, human-like personal assistant inside LifeApp on iPhone Duo.',
+      trainingRules: [],
+      scopes: ['finance', 'shopping', 'todos', 'crm'],
+      enabled: true,
+      createdAt: '',
+    };
+  };
 
   // If an image is attached, route directly to a vision-capable model!
   if (imageUrl) {
@@ -1253,7 +1392,7 @@ export async function runAssistantCommand(
       input || 'Describe what is in this image and read any text clearly.',
       store,
       history,
-      { imageUrl, onStream },
+      { imageUrl, onStream, voiceMode },
     );
     if (run.ok) {
       return {
@@ -1271,6 +1410,31 @@ export async function runAssistantCommand(
     };
   }
 
+  // In Live Voice Conversation mode, always talk naturally through the real AI (never rigid offline regexes)
+  if (voiceMode && hasAnyKey) {
+    const selectedAgent = activeAgent ?? buildDefaultAgent();
+    const run = await runAgentMission(selectedAgent, input, store, history, {
+      onStream,
+      voiceMode: true,
+    });
+    if (run.ok) {
+      return {
+        text: run.text,
+        reasoning: run.reasoning,
+        agentName: selectedAgent.name,
+        modelLabel: run.usedModel,
+        links: run.links,
+      };
+    }
+    return {
+      text: `I hit a quick connection issue: ${run.text}`,
+      agentName: selectedAgent.name,
+      links: [{ label: 'Open Settings', action: 'navigate', target: 'settings' }],
+    };
+  }
+
+  const looksLikeQuestion = input.endsWith('?');
+
   // 1. Help
   if (/^(help|\?|what can you do|commands)$/.test(lower)) {
     return {
@@ -1282,7 +1446,7 @@ export async function runAssistantCommand(
         '• To-Do: "todo call dentist tomorrow high"',
         '• Army CRM: "find Omer" or "log Daniel confirmed pickup"',
         '',
-        'Or pick any specialist in the Crew bar (or Dispatch multiple agents in parallel) via OmniRoute, Gemini, Groq, OpenRouter (Gemma 4 / Nemotron / Kimi), or Custom endpoints.',
+        'Or tap Live Call to talk back-and-forth in real time with Gemini, Groq, OpenRouter, NVIDIA NIM, or OmniRoute.',
       ].join('\n'),
     };
   }
@@ -1311,7 +1475,7 @@ export async function runAssistantCommand(
   const expenseMatch = input.match(
     /^(?:spent|paid|expense|cost|bought|-)\s*[₪$€]?\s*(\d+(?:[.,]\d+)?)\s*(?:[₪$€]|nis|ils|usd)?\s*(?:on|for|at)?\s*(.*)$/i,
   );
-  if (expenseMatch) {
+  if (expenseMatch && !looksLikeQuestion) {
     const amount = parseFloat(expenseMatch[1].replace(',', '.'));
     const desc = expenseMatch[2].trim() || 'Expense';
     if (Number.isFinite(amount) && amount > 0) {
@@ -1358,7 +1522,7 @@ export async function runAssistantCommand(
   const incomeMatch = input.match(
     /^(?:income|earned|received|got|made|\+)\s*[₪$€]?\s*(\d+(?:[.,]\d+)?)\s*(?:[₪$€]|nis|ils|usd)?\s*(?:from|for)?\s*(.*)$/i,
   );
-  if (incomeMatch) {
+  if (incomeMatch && !looksLikeQuestion) {
     const amount = parseFloat(incomeMatch[1].replace(',', '.'));
     const desc = incomeMatch[2].trim() || 'Income';
     if (Number.isFinite(amount) && amount > 0) {
@@ -1379,11 +1543,12 @@ export async function runAssistantCommand(
     }
   }
 
-  // 5. Instant local Shopping items
-  const shopMatch =
-    input.match(/^(?:buy|shopping|grocery|groceries)\s+(.+)$/i) ||
-    input.match(/^add\s+(.+?)\s+to\s+(?:my\s+)?(?:shopping|groceries|list)$/i);
-  if (shopMatch) {
+  // 5. Instant local Shopping items (skip questions so conversational sentences go to AI)
+  const shopMatch = !looksLikeQuestion
+    ? input.match(/^(?:buy|shopping|grocery|groceries)\s+(.+)$/i) ||
+      input.match(/^add\s+(.+?)\s+to\s+(?:my\s+)?(?:shopping|groceries|list)$/i)
+    : null;
+  if (shopMatch && !/^(me |something |anything |if |or |whether )/i.test(shopMatch[1].trim())) {
     const rawItems = shopMatch[1]
       .split(/,| and /i)
       .map((s) => s.trim())
@@ -1423,10 +1588,10 @@ export async function runAssistantCommand(
     }
   }
 
-  // 6. Instant local To-Do task
-  const todoMatch = input.match(
-    /^(?:todo|to-do|task|remind me to|remind me)\s+(.+)$/i,
-  );
+  // 6. Instant local To-Do task (never hijack conversational questions like "remind me how much...")
+  const todoMatch = !looksLikeQuestion
+    ? input.match(/^(?:todo|to-do|task|remind me to)\s+(.+)$/i)
+    : null;
   if (todoMatch) {
     let body = todoMatch[1].trim();
     let dueDate = '';
@@ -1464,7 +1629,7 @@ export async function runAssistantCommand(
     }
   }
 
-  // 7. Instant local CRM log / lookup
+  // 7. Instant local CRM log / lookup (only short-circuit if an Army Contact actually matches!)
   const logMatch = input.match(/^log\s+(\S+)\s+(.+)$/i);
   if (logMatch) {
     const matches = findMatchingContacts(store.contacts, logMatch[1]);
@@ -1483,73 +1648,42 @@ export async function runAssistantCommand(
     }
   }
 
-  const contactMatch = input.match(/^(?:find|call|contact|phone|whatsapp)\s+(.+)$/i);
+  const contactMatch = !looksLikeQuestion
+    ? input.match(/^(?:find|call|contact|phone|whatsapp)\s+(.+)$/i)
+    : null;
   if (contactMatch) {
     const matches = findMatchingContacts(store.contacts, contactMatch[1]);
-    if (matches.length === 0) {
+    if (matches.length > 0) {
+      const c = matches[0];
+      const links: AssistantActionLink[] = [];
+      if (c.phone) {
+        links.push({ label: `Call ${c.fullName.split(' ')[0]}`, action: 'call', target: c.phone });
+        links.push({ label: 'WhatsApp', action: 'whatsapp', target: c.phone });
+      }
+      links.push({ label: 'Open Contacts', action: 'navigate', target: 'crm' });
+      return {
+        text: `${c.rank ? `${c.rank} ` : ''}${c.fullName}${c.role ? ` — ${c.role}` : ''}\n${
+          c.unit ? `${c.unit}` : ''
+        }${c.baseLocation ? ` · ${c.baseLocation}` : ''}\nPhone: ${
+          c.phone || 'Not saved'
+        }${c.callsign ? ` · Callsign: ${c.callsign}` : ''}`,
+        modelLabel: 'Instant Local',
+        links,
+      };
+    } else if (!hasAnyKey) {
       return {
         text: `No army contact matched "${contactMatch[1]}".`,
         links: [{ label: 'Open Contacts', action: 'navigate', target: 'crm' }],
       };
     }
-    const c = matches[0];
-    const links: AssistantActionLink[] = [];
-    if (c.phone) {
-      links.push({ label: `Call ${c.fullName.split(' ')[0]}`, action: 'call', target: c.phone });
-      links.push({ label: 'WhatsApp', action: 'whatsapp', target: c.phone });
-    }
-    links.push({ label: 'Open Contacts', action: 'navigate', target: 'crm' });
-    return {
-      text: `${c.rank ? `${c.rank} ` : ''}${c.fullName}${c.role ? ` — ${c.role}` : ''}\n${
-        c.unit ? `${c.unit}` : ''
-      }${c.baseLocation ? ` · ${c.baseLocation}` : ''}\nPhone: ${
-        c.phone || 'Not saved'
-      }${c.callsign ? ` · Callsign: ${c.callsign}` : ''}`,
-      modelLabel: 'Instant Local',
-      links,
-    };
   }
 
   // 8. If an active Agent OR any AI key is configured, route through the multi-provider agent engine!
   if (hasAnyKey) {
-    const defaultProvider: AgentProfile['provider'] = store.settings.omniRouteBaseUrl?.trim()
-      ? 'omniroute'
-      : store.settings.nvidiaApiKey?.trim()
-        ? 'nvidia'
-        : store.settings.geminiApiKey?.trim()
-          ? 'gemini'
-          : store.settings.groqApiKey?.trim()
-            ? 'groq'
-            : store.settings.openRouterApiKey?.trim()
-              ? 'openrouter'
-              : 'custom';
-    const defaultModel =
-      defaultProvider === 'omniroute'
-        ? 'auto/cheap'
-        : defaultProvider === 'nvidia'
-          ? 'nvidia/nemotron-3.5-bolt-e4b'
-          : defaultProvider === 'gemini'
-            ? 'gemini-3.8-flash'
-            : defaultProvider === 'groq'
-              ? 'openai/gpt-oss-120b'
-              : 'openrouter/free';
-
-    const selectedAgent: AgentProfile = activeAgent ?? {
-      id: 'default_assistant',
-      name: 'LifeApp Assistant',
-      role: 'General Assistant',
-      provider: defaultProvider,
-      modelId: defaultModel,
-      systemPrompt:
-        'You are a concise, practical personal assistant inside LifeApp on iPhone Duo.',
-      trainingRules: [],
-      scopes: ['finance', 'shopping', 'todos', 'crm'],
-      enabled: true,
-      createdAt: '',
-    };
-
+    const selectedAgent: AgentProfile = activeAgent ?? buildDefaultAgent();
     const run = await runAgentMission(selectedAgent, input, store, history, {
       onStream,
+      voiceMode,
     });
     if (run.ok) {
       return {

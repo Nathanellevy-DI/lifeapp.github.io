@@ -17,7 +17,10 @@ import {
   ImagePlus,
   MessageSquare,
   Mic,
+  MicOff,
   Pencil,
+  PhoneCall,
+  PhoneOff,
   Play,
   Plus,
   Send,
@@ -48,10 +51,13 @@ import {
   type AssistantMessage,
 } from '../utils/assistantEngine';
 import {
+  createStreamingSpeaker,
   speakText,
   startVoiceRecognition,
   stopSpeaking,
   unlockSpeech,
+  warmVoices,
+  type StreamingSpeaker,
   type VoiceSession,
 } from '../utils/voiceEngine';
 
@@ -93,6 +99,7 @@ interface AssistantDrawerProps {
 }
 
 type DrawerTab = 'chat' | 'crew' | 'dispatch';
+type LiveCallPhase = 'listening' | 'thinking' | 'speaking' | 'paused';
 
 interface DispatchCardState {
   agentId: string;
@@ -148,6 +155,15 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
 
+  // --- Live Real-Time Voice Call state ---
+  const [liveCallOpen, setLiveCallOpen] = useState(false);
+  const [livePhase, setLivePhase] = useState<LiveCallPhase>('paused');
+  const [liveMuted, setLiveMuted] = useState(false);
+  const [liveUserCaption, setLiveUserCaption] = useState('');
+  const [liveAiCaption, setLiveAiCaption] = useState('');
+  const [liveLinks, setLiveLinks] = useState<AssistantActionLink[]>([]);
+  const [liveTurnCount, setLiveTurnCount] = useState(0);
+
   // --- Crew Trainer state ---
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
   const [creatingAgent, setCreatingAgent] = useState(false);
@@ -173,6 +189,10 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
   const scrollRef = useRef<{ scrollToEnd?: (opts?: { animated?: boolean }) => void } | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const voiceSessionRef = useRef<VoiceSession | null>(null);
+  const streamingSpeakerRef = useRef<StreamingSpeaker | null>(null);
+  const liveCallActiveRef = useRef(false);
+  const liveMutedRef = useRef(false);
+  const liveResumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const activeChatAgent = useMemo(
     () => store.agents.find((a) => a.id === selectedAgentId) ?? null,
@@ -189,6 +209,11 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
     [store.chatThreads, selectedAgentId],
   );
 
+  const latestThreadRef = useRef<AssistantMessage[]>(savedThread);
+  useEffect(() => {
+    latestThreadRef.current = savedThread;
+  }, [savedThread]);
+
   const messages: AssistantMessage[] = useMemo(() => {
     if (savedThread.length > 0) return savedThread;
     return [
@@ -198,31 +223,57 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
         createdAt: new Date().toISOString(),
         agentName: activeChatAgent?.name,
         text: activeChatAgent
-          ? `${activeChatAgent.name} (${activeChatAgent.role}) is ready. Your messages here are saved automatically on this device — type, tap the Mic to speak, or attach a photo.`
-          : 'Ready. Your chats are saved automatically on this device. Tap the Mic to speak, attach a photo/receipt, or use instant shortcuts ("spent 45 on coffee", "buy milk x2").',
+          ? `${activeChatAgent.name} (${activeChatAgent.role}) is ready. Tap Talk for a live back-and-forth voice call, type below, or attach a photo — every message saves automatically.`
+          : 'Ready. Tap Talk above for a live real-time voice conversation, type naturally, or attach a receipt/photo. Everything saves automatically on your device.',
       },
     ];
   }, [savedThread, activeChatAgent]);
 
-  // Stop any active mic or speech output when closing drawer
+  // Pre-warm iOS Safari speech voices on mount
+  useEffect(() => {
+    warmVoices();
+  }, []);
+
+  const stopAllAudioAndMic = () => {
+    if (liveResumeTimerRef.current) {
+      clearTimeout(liveResumeTimerRef.current);
+      liveResumeTimerRef.current = null;
+    }
+    voiceSessionRef.current?.abort();
+    voiceSessionRef.current = null;
+    streamingSpeakerRef.current?.stop();
+    streamingSpeakerRef.current = null;
+    setListening(false);
+    stopSpeaking();
+    setSpeakingMsgId(null);
+  };
+
+  // Stop any active mic, live call, or speech output when closing drawer
   useEffect(() => {
     if (!open) {
-      voiceSessionRef.current?.abort();
-      voiceSessionRef.current = null;
-      setListening(false);
-      stopSpeaking();
-      setSpeakingMsgId(null);
+      liveCallActiveRef.current = false;
+      setLiveCallOpen(false);
+      setLivePhase('paused');
+      stopAllAudioAndMic();
     }
   }, [open]);
 
+  // Cleanup on unmount
+  useEffect(() => {
+    return () => {
+      liveCallActiveRef.current = false;
+      stopAllAudioAndMic();
+    };
+  }, []);
+
   // Auto-scroll to newest message
   useEffect(() => {
-    if (!open || tab !== 'chat') return;
+    if (!open || tab !== 'chat' || liveCallOpen) return;
     const t = setTimeout(() => {
       scrollRef.current?.scrollToEnd?.({ animated: true });
     }, 60);
     return () => clearTimeout(t);
-  }, [open, tab, savedThread.length, busy, streamingDraft?.content]);
+  }, [open, tab, liveCallOpen, savedThread.length, busy, streamingDraft?.content]);
 
   if (!open) return null;
 
@@ -269,12 +320,18 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
     if ((!trimmed && !attachedImage) || busy) return;
 
     const shouldSpeak = forceSpeak || voiceAutoSpeak;
+    let streamSpeaker: StreamingSpeaker | null = null;
     if (shouldSpeak) {
       unlockSpeech();
+      streamingSpeakerRef.current?.stop();
+      streamSpeaker = createStreamingSpeaker(voiceLang, {
+        onDone: () => setSpeakingMsgId(null),
+      });
+      streamingSpeakerRef.current = streamSpeaker;
     }
 
     const threadId = selectedAgentId;
-    const historySnapshot = savedThread;
+    const historySnapshot = latestThreadRef.current;
 
     const userMsg: AssistantMessage = {
       id: `u_${Date.now()}`,
@@ -283,6 +340,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
       imageUrl: attachedImage ?? undefined,
       createdAt: new Date().toISOString(),
     };
+    latestThreadRef.current = [...historySnapshot, userMsg];
     store.appendChatMessage(threadId, userMsg);
     setInput('');
     setPendingImage(null);
@@ -298,7 +356,13 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
         activeChatAgent,
         {
           imageUrl: attachedImage ?? undefined,
-          onStream: (chunk) => setStreamingDraft(chunk),
+          voiceMode: shouldSpeak && !attachedImage,
+          onStream: (chunk) => {
+            setStreamingDraft(chunk);
+            if (streamSpeaker && chunk.content) {
+              streamSpeaker.pushText(chunk.content);
+            }
+          },
         },
       );
       const replyId = `a_${Date.now() + 1}`;
@@ -312,17 +376,242 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
         links: result.links,
         createdAt: new Date().toISOString(),
       };
+      latestThreadRef.current = [...latestThreadRef.current, replyMsg];
       store.appendChatMessage(threadId, replyMsg);
 
-      if (shouldSpeak && result.text) {
+      if (streamSpeaker && result.text) {
         setSpeakingMsgId(replyId);
-        speakText(result.text, voiceLang, () => {
-          setSpeakingMsgId((cur) => (cur === replyId ? null : cur));
-        });
+        streamSpeaker.finish(result.text);
       }
     } finally {
       setStreamingDraft(null);
       setBusy(false);
+    }
+  };
+
+  // --- Real-Time Live Voice Call Loop ---
+  const startLiveListening = () => {
+    if (!liveCallActiveRef.current || liveMutedRef.current) {
+      setLivePhase('paused');
+      return;
+    }
+    if (liveResumeTimerRef.current) {
+      clearTimeout(liveResumeTimerRef.current);
+      liveResumeTimerRef.current = null;
+    }
+    streamingSpeakerRef.current?.stop();
+    streamingSpeakerRef.current = null;
+    stopSpeaking();
+    setVoiceError(null);
+    setLiveUserCaption('');
+    setLivePhase('listening');
+
+    const session = startVoiceRecognition({
+      lang: voiceLang,
+      silenceMs: 1450,
+      onInterim: (transcript) => {
+        setLiveUserCaption(transcript);
+      },
+      onFinal: (transcript) => {
+        voiceSessionRef.current = null;
+        setListening(false);
+        if (!liveCallActiveRef.current) return;
+        void runLiveVoiceTurn(transcript);
+      },
+      onNoSpeech: () => {
+        voiceSessionRef.current = null;
+        setListening(false);
+        if (liveCallActiveRef.current) {
+          setLivePhase('paused');
+        }
+      },
+      onError: (errMsg) => {
+        voiceSessionRef.current = null;
+        setListening(false);
+        setVoiceError(errMsg);
+        if (liveCallActiveRef.current) {
+          setLivePhase('paused');
+        }
+      },
+      onEnd: () => {
+        setListening(false);
+      },
+    });
+
+    if (session) {
+      voiceSessionRef.current = session;
+      setListening(true);
+    } else {
+      setLivePhase('paused');
+    }
+  };
+
+  const runLiveVoiceTurn = async (spokenText: string) => {
+    const trimmed = spokenText.trim();
+    if (!trimmed || !liveCallActiveRef.current) return;
+
+    const threadId = selectedAgentId;
+    const historySnapshot = latestThreadRef.current;
+
+    const userMsg: AssistantMessage = {
+      id: `u_${Date.now()}`,
+      role: 'user',
+      text: trimmed,
+      createdAt: new Date().toISOString(),
+    };
+    latestThreadRef.current = [...historySnapshot, userMsg];
+    store.appendChatMessage(threadId, userMsg);
+
+    setLiveUserCaption(trimmed);
+    setLiveAiCaption('');
+    setLiveLinks([]);
+    setLivePhase('thinking');
+    setBusy(true);
+
+    let finishedTurn = false;
+    const scheduleAutoListen = () => {
+      if (finishedTurn) return;
+      finishedTurn = true;
+      if (!liveCallActiveRef.current || liveMutedRef.current) {
+        setLivePhase('paused');
+        return;
+      }
+      // Give iOS Safari AVAudioSession 360ms to transition cleanly from speaker back to mic
+      liveResumeTimerRef.current = setTimeout(() => {
+        if (liveCallActiveRef.current && !liveMutedRef.current) {
+          startLiveListening();
+        }
+      }, 360);
+    };
+
+    const speaker = createStreamingSpeaker(voiceLang, {
+      onFirstSpeak: () => {
+        if (liveCallActiveRef.current) {
+          setLivePhase('speaking');
+        }
+      },
+      onDone: () => {
+        scheduleAutoListen();
+      },
+    });
+    streamingSpeakerRef.current = speaker;
+
+    try {
+      const result = await runAssistantCommand(
+        trimmed,
+        store,
+        historySnapshot,
+        activeChatAgent,
+        {
+          voiceMode: true,
+          onStream: (chunk) => {
+            if (!liveCallActiveRef.current) return;
+            if (chunk.content) {
+              setLiveAiCaption(chunk.content);
+              speaker.pushText(chunk.content);
+            }
+          },
+        },
+      );
+
+      if (!liveCallActiveRef.current) {
+        speaker.stop();
+        return;
+      }
+
+      const replyId = `a_${Date.now() + 1}`;
+      const replyMsg: AssistantMessage = {
+        id: replyId,
+        role: 'assistant',
+        text: result.text,
+        reasoning: result.reasoning,
+        agentName: result.agentName,
+        modelLabel: result.modelLabel,
+        links: result.links,
+        createdAt: new Date().toISOString(),
+      };
+      latestThreadRef.current = [...latestThreadRef.current, replyMsg];
+      store.appendChatMessage(threadId, replyMsg);
+
+      setLiveAiCaption(result.text);
+      setLiveLinks(result.links ?? []);
+      setLiveTurnCount((n) => n + 1);
+      setLivePhase('speaking');
+      speaker.finish(result.text);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStartLiveCall = () => {
+    unlockSpeech();
+    stopAllAudioAndMic();
+    liveCallActiveRef.current = true;
+    liveMutedRef.current = false;
+    setLiveMuted(false);
+    setLiveCallOpen(true);
+    setLiveUserCaption('');
+    setLiveAiCaption(
+      activeChatAgent
+        ? `${activeChatAgent.name} is listening — talk naturally.`
+        : 'I’m listening — talk to me like a real conversation.',
+    );
+    setLiveLinks([]);
+    setVoiceError(null);
+    startLiveListening();
+  };
+
+  const handleEndLiveCall = () => {
+    liveCallActiveRef.current = false;
+    liveMutedRef.current = false;
+    setLiveMuted(false);
+    setLiveCallOpen(false);
+    setLivePhase('paused');
+    stopAllAudioAndMic();
+  };
+
+  const handleLivePrimaryAction = () => {
+    if (livePhase === 'speaking') {
+      // Barge-in / interrupt AI mid-sentence and immediately listen!
+      streamingSpeakerRef.current?.stop();
+      streamingSpeakerRef.current = null;
+      stopSpeaking();
+      liveMutedRef.current = false;
+      setLiveMuted(false);
+      startLiveListening();
+      return;
+    }
+    if (livePhase === 'listening') {
+      // Force end-of-turn immediately and send
+      voiceSessionRef.current?.stop();
+      return;
+    }
+    if (livePhase === 'paused') {
+      unlockSpeech();
+      liveMutedRef.current = false;
+      setLiveMuted(false);
+      startLiveListening();
+    }
+  };
+
+  const handleToggleLiveMute = () => {
+    const next = !liveMuted;
+    liveMutedRef.current = next;
+    setLiveMuted(next);
+    if (next) {
+      if (liveResumeTimerRef.current) {
+        clearTimeout(liveResumeTimerRef.current);
+        liveResumeTimerRef.current = null;
+      }
+      voiceSessionRef.current?.abort();
+      voiceSessionRef.current = null;
+      setListening(false);
+      if (livePhase === 'listening') {
+        setLivePhase('paused');
+      }
+    } else if (livePhase === 'paused') {
+      unlockSpeech();
+      startLiveListening();
     }
   };
 
@@ -946,8 +1235,32 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
           </View>
 
           <View style={styles.headerActions}>
-            {tab === 'chat' && (
+            {tab === 'chat' && !liveCallOpen && (
               <>
+                <Pressable
+                  nativeID="assistant-live-call-btn"
+                  accessibilityRole="button"
+                  accessibilityLabel="Start real-time voice conversation"
+                  onPress={handleStartLiveCall}
+                  style={({ pressed }) => [
+                    styles.liveCallHeaderBtn,
+                    {
+                      backgroundColor: theme.accent,
+                      opacity: pressed ? 0.8 : 1,
+                    },
+                  ]}
+                >
+                  <PhoneCall size={13} color={theme.accentInk} strokeWidth={2.2} />
+                  <Text
+                    style={[
+                      styles.liveCallHeaderText,
+                      { color: theme.accentInk },
+                    ]}
+                  >
+                    Talk
+                  </Text>
+                </Pressable>
+
                 <Pressable
                   nativeID="assistant-voice-lang-btn"
                   accessibilityRole="button"
@@ -1047,6 +1360,36 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
               </>
             )}
 
+            {liveCallOpen && (
+              <Pressable
+                nativeID="live-call-lang-btn"
+                accessibilityRole="button"
+                accessibilityLabel="Switch voice language"
+                onPress={() =>
+                  store.updateSettings({
+                    voiceLang: voiceLang === 'he-IL' ? 'en-US' : 'he-IL',
+                  })
+                }
+                style={({ pressed }) => [
+                  styles.headerPillBtn,
+                  {
+                    backgroundColor: theme.surfaceSubtle,
+                    borderColor: theme.border,
+                    opacity: pressed ? 0.75 : 1,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.headerPillText,
+                    { color: theme.inkSecondary },
+                  ]}
+                >
+                  {voiceLang === 'he-IL' ? 'עב' : 'EN'}
+                </Text>
+              </Pressable>
+            )}
+
             <Pressable
               nativeID="assistant-close-btn"
               accessibilityRole="button"
@@ -1065,6 +1408,342 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
           </View>
         </View>
 
+        {/* ================= LIVE REAL-TIME VOICE CALL MODE ================= */}
+        {liveCallOpen ? (
+          <View
+            nativeID="live-voice-call-panel"
+            style={[styles.liveCallStage, { backgroundColor: theme.bg }]}
+          >
+            {/* Active Agent & Status */}
+            <View style={styles.liveCallTopMeta}>
+              <Text style={[styles.liveAgentTitle, { color: theme.ink }]}>
+                {activeChatAgent ? activeChatAgent.name : 'LifeApp Assistant'}
+              </Text>
+              <View
+                style={[
+                  styles.liveStatusPill,
+                  {
+                    backgroundColor:
+                      livePhase === 'listening'
+                        ? theme.amberSoft
+                        : livePhase === 'speaking'
+                          ? theme.accentSoft
+                          : theme.surfaceSubtle,
+                    borderColor:
+                      livePhase === 'listening'
+                        ? theme.amber
+                        : livePhase === 'speaking'
+                          ? theme.accent
+                          : theme.border,
+                  },
+                ]}
+              >
+                <View
+                  style={[
+                    styles.voiceDot,
+                    {
+                      backgroundColor:
+                        livePhase === 'listening'
+                          ? theme.amber
+                          : livePhase === 'speaking'
+                            ? theme.accent
+                            : theme.inkMuted,
+                    },
+                  ]}
+                />
+                <Text
+                  style={[
+                    styles.liveStatusText,
+                    {
+                      color:
+                        livePhase === 'listening'
+                          ? theme.amberText
+                          : livePhase === 'speaking'
+                            ? theme.accentText
+                            : theme.inkSecondary,
+                    },
+                  ]}
+                >
+                  {livePhase === 'listening'
+                    ? 'LISTENING'
+                    : livePhase === 'thinking'
+                      ? 'THINKING'
+                      : livePhase === 'speaking'
+                        ? 'SPEAKING'
+                        : liveMuted
+                          ? 'MUTED'
+                          : 'READY'}
+                </Text>
+              </View>
+            </View>
+
+            {/* Acoustic Center Ring (Tap to Interrupt / Send / Resume) */}
+            <Pressable
+              nativeID="live-call-ring-btn"
+              accessibilityRole="button"
+              accessibilityLabel={
+                livePhase === 'speaking'
+                  ? 'Tap to interrupt and speak'
+                  : livePhase === 'listening'
+                    ? 'Tap to send what you said'
+                    : 'Tap to start listening'
+              }
+              onPress={handleLivePrimaryAction}
+              style={({ pressed }) => [
+                styles.liveOuterRing,
+                {
+                  borderColor:
+                    livePhase === 'listening'
+                      ? theme.amber
+                      : livePhase === 'speaking'
+                        ? theme.accent
+                        : theme.borderStrong,
+                  backgroundColor:
+                    livePhase === 'listening'
+                      ? theme.amberSoft
+                      : livePhase === 'speaking'
+                        ? theme.accentSoft
+                        : theme.surface,
+                  opacity: pressed ? 0.85 : 1,
+                },
+              ]}
+            >
+              <View
+                style={[
+                  styles.liveInnerRing,
+                  {
+                    backgroundColor:
+                      livePhase === 'listening'
+                        ? theme.amber
+                        : livePhase === 'speaking'
+                          ? theme.accent
+                          : theme.surfaceSubtle,
+                  },
+                ]}
+              >
+                {livePhase === 'listening' ? (
+                  <Mic size={30} color="#FFFFFF" strokeWidth={2} />
+                ) : livePhase === 'speaking' ? (
+                  <Volume2 size={30} color={theme.accentInk} strokeWidth={2} />
+                ) : livePhase === 'thinking' ? (
+                  <Cpu size={28} color={theme.inkSecondary} strokeWidth={2} />
+                ) : (
+                  <MicOff size={28} color={theme.inkMuted} strokeWidth={2} />
+                )}
+              </View>
+            </Pressable>
+
+            <Text style={[styles.liveHintText, { color: theme.inkMuted }]}>
+              {livePhase === 'listening'
+                ? 'Speak naturally — pauses send automatically, or tap ring to send now'
+                : livePhase === 'thinking'
+                  ? 'Streaming response...'
+                  : livePhase === 'speaking'
+                    ? 'Tap ring anytime to interrupt and talk'
+                    : 'Tap the ring to speak'}
+            </Text>
+
+            {/* Live Transcript Cards */}
+            <ScrollView
+              style={styles.liveCaptionsScroll}
+              contentContainerStyle={styles.liveCaptionsContent}
+            >
+              {!!voiceError && (
+                <View
+                  style={[
+                    styles.liveCaptionCard,
+                    {
+                      backgroundColor: theme.dangerSoft,
+                      borderColor: theme.danger,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.liveCaptionBody,
+                      { color: theme.danger },
+                    ]}
+                  >
+                    {voiceError}
+                  </Text>
+                </View>
+              )}
+
+              {!!liveUserCaption && (
+                <View
+                  style={[
+                    styles.liveCaptionCard,
+                    {
+                      backgroundColor: theme.surface,
+                      borderColor: theme.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[styles.liveCaptionRole, { color: theme.amberText }]}
+                  >
+                    YOU
+                  </Text>
+                  <Text
+                    dir="auto"
+                    style={[styles.liveCaptionBody, { color: theme.ink }]}
+                  >
+                    {liveUserCaption}
+                  </Text>
+                </View>
+              )}
+
+              {!!liveAiCaption && (
+                <View
+                  style={[
+                    styles.liveCaptionCard,
+                    {
+                      backgroundColor: theme.surface,
+                      borderColor: theme.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.liveCaptionRole,
+                      { color: theme.accentText },
+                    ]}
+                  >
+                    {activeChatAgent ? activeChatAgent.name.toUpperCase() : 'AI'}
+                  </Text>
+                  <Text
+                    dir="auto"
+                    style={[styles.liveCaptionBody, { color: theme.ink }]}
+                  >
+                    {liveAiCaption}
+                  </Text>
+                  {liveLinks.length > 0 && (
+                    <View style={[styles.linksRow, { marginTop: 6 }]}>
+                      {liveLinks.map((link) => (
+                        <Pressable
+                          key={`live_${link.label}`}
+                          onPress={() => {
+                            handleEndLiveCall();
+                            void handleActionLink(link);
+                          }}
+                          style={[
+                            styles.linkChip,
+                            { backgroundColor: theme.accentSoft },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.linkChipText,
+                              { color: theme.accentText },
+                            ]}
+                          >
+                            {link.label}
+                          </Text>
+                        </Pressable>
+                      ))}
+                    </View>
+                  )}
+                </View>
+              )}
+            </ScrollView>
+
+            {/* Bottom Call Control Bar */}
+            <View
+              style={[
+                styles.liveControlsBar,
+                {
+                  backgroundColor: theme.surface,
+                  borderTopColor: theme.border,
+                },
+              ]}
+            >
+              <Pressable
+                nativeID="live-call-mute-btn"
+                accessibilityRole="button"
+                accessibilityLabel={liveMuted ? 'Unmute mic' : 'Mute mic'}
+                onPress={handleToggleLiveMute}
+                style={({ pressed }) => [
+                  styles.liveControlBtn,
+                  {
+                    backgroundColor: liveMuted
+                      ? theme.amberSoft
+                      : theme.surfaceSubtle,
+                    borderColor: liveMuted ? theme.amber : theme.border,
+                    opacity: pressed ? 0.78 : 1,
+                  },
+                ]}
+              >
+                {liveMuted ? (
+                  <MicOff size={18} color={theme.amberText} strokeWidth={2} />
+                ) : (
+                  <Mic size={18} color={theme.ink} strokeWidth={2} />
+                )}
+                <Text
+                  style={[
+                    styles.liveControlLabel,
+                    { color: liveMuted ? theme.amberText : theme.inkSecondary },
+                  ]}
+                >
+                  {liveMuted ? 'Muted' : 'Mute'}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                nativeID="live-call-action-btn"
+                accessibilityRole="button"
+                onPress={handleLivePrimaryAction}
+                style={({ pressed }) => [
+                  styles.liveControlPrimaryBtn,
+                  {
+                    backgroundColor:
+                      livePhase === 'listening'
+                        ? theme.amber
+                        : theme.accent,
+                    opacity: pressed ? 0.82 : 1,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.liveControlPrimaryText,
+                    { color: '#FFFFFF' },
+                  ]}
+                >
+                  {livePhase === 'speaking'
+                    ? 'Interrupt'
+                    : livePhase === 'listening'
+                      ? 'Send Now'
+                      : livePhase === 'thinking'
+                        ? 'Thinking...'
+                        : 'Speak'}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                nativeID="live-call-end-btn"
+                accessibilityRole="button"
+                accessibilityLabel="End live voice conversation"
+                onPress={handleEndLiveCall}
+                style={({ pressed }) => [
+                  styles.liveControlBtn,
+                  {
+                    backgroundColor: theme.dangerSoft,
+                    borderColor: theme.danger,
+                    opacity: pressed ? 0.78 : 1,
+                  },
+                ]}
+              >
+                <PhoneOff size={18} color={theme.danger} strokeWidth={2} />
+                <Text
+                  style={[styles.liveControlLabel, { color: theme.danger }]}
+                >
+                  {liveTurnCount > 0 ? 'Save & End' : 'End'}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : (
+          <>
         {/* 3-Tab Switcher: Chat | Crew | Dispatch */}
         <View
           style={[
@@ -2148,6 +2827,8 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
             )}
           </ScrollView>
         )}
+          </>
+        )}
       </View>
     </View>
   );
@@ -2846,5 +3527,147 @@ const styles = StyleSheet.create({
     fontFamily: FONT_SANS,
     fontSize: 12,
     fontWeight: '600',
+  },
+  liveCallHeaderBtn: {
+    height: 32,
+    paddingHorizontal: 10,
+    borderRadius: RADII.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    cursor: 'pointer',
+  },
+  liveCallHeaderText: {
+    fontFamily: FONT_SANS,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  liveCallStage: {
+    flex: 1,
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingTop: 18,
+  },
+  liveCallTopMeta: {
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 16,
+  },
+  liveAgentTitle: {
+    fontFamily: FONT_SANS,
+    fontSize: 17,
+    fontWeight: '700',
+    letterSpacing: -0.3,
+  },
+  liveStatusPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: RADII.pill,
+    borderWidth: 1,
+  },
+  liveStatusText: {
+    fontFamily: FONT_MONO,
+    fontSize: 10.5,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+  },
+  liveOuterRing: {
+    width: 112,
+    height: 112,
+    borderRadius: 56,
+    borderWidth: 2,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 14,
+    marginBottom: 8,
+    cursor: 'pointer',
+  },
+  liveInnerRing: {
+    width: 78,
+    height: 78,
+    borderRadius: 39,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  liveHintText: {
+    fontFamily: FONT_SANS,
+    fontSize: 12,
+    textAlign: 'center',
+    paddingHorizontal: 20,
+    marginBottom: 10,
+  },
+  liveCaptionsScroll: {
+    flex: 1,
+    width: '100%',
+  },
+  liveCaptionsContent: {
+    paddingHorizontal: 16,
+    paddingBottom: 16,
+    gap: 10,
+  },
+  liveCaptionCard: {
+    borderWidth: 1,
+    borderRadius: RADII.md,
+    paddingHorizontal: 13,
+    paddingVertical: 10,
+    gap: 4,
+  },
+  liveCaptionRole: {
+    fontFamily: FONT_MONO,
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.5,
+  },
+  liveCaptionBody: {
+    fontFamily: FONT_SANS,
+    fontSize: 14.5,
+    lineHeight: 21,
+  },
+  liveControlsBar: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    paddingHorizontal: 14,
+    paddingTop: 12,
+    paddingBottom: 8,
+    borderTopWidth: 1,
+    flexShrink: 0,
+  },
+  liveControlBtn: {
+    minWidth: 84,
+    height: 46,
+    paddingHorizontal: 10,
+    borderRadius: RADII.md,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    cursor: 'pointer',
+  },
+  liveControlLabel: {
+    fontFamily: FONT_SANS,
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  liveControlPrimaryBtn: {
+    flex: 1,
+    height: 46,
+    borderRadius: RADII.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+    cursor: 'pointer',
+  },
+  liveControlPrimaryText: {
+    fontFamily: FONT_SANS,
+    fontSize: 14,
+    fontWeight: '700',
   },
 });
